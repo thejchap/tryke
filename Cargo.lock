@@ -281,6 +281,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "char_str"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cba78a5abb515610e10af297615434b019755b5d7be14e559ff5340dff50c4"
+dependencies = [
+ "castaway",
+ "itoa",
+ "ryu",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1524,14 +1535,34 @@ dependencies = [
  "aho-corasick",
  "arrayvec",
  "bitflags 2.11.0",
- "char_str",
+ "char_str 0.0.2",
  "compact_str",
  "get-size2",
  "is-macro",
  "memchr",
- "ruff_python_trivia",
- "ruff_source_file",
- "ruff_text_size",
+ "ruff_python_trivia 0.0.6",
+ "ruff_source_file 0.0.6",
+ "ruff_text_size 0.0.6",
+ "rustc-hash",
+ "thin-vec",
+ "thiserror",
+]
+
+[[package]]
+name = "ruff_python_ast"
+version = "0.0.23"
+source = "git+https://github.com/astral-sh/ruff?tag=0.17.6#a7ba68b4919e56b6af949a42b2da38fe4eec67a9"
+dependencies = [
+ "aho-corasick",
+ "arrayvec",
+ "bitflags 2.11.0",
+ "char_str 0.0.4",
+ "compact_str",
+ "is-macro",
+ "memchr",
+ "ruff_python_trivia 0.0.23",
+ "ruff_source_file 0.0.23",
+ "ruff_text_size 0.0.23",
  "rustc-hash",
  "thin-vec",
  "thiserror",
@@ -1547,9 +1578,9 @@ dependencies = [
  "drop_bomb",
  "get-size2",
  "memchr",
- "ruff_python_ast",
- "ruff_python_trivia",
- "ruff_text_size",
+ "ruff_python_ast 0.0.6",
+ "ruff_python_trivia 0.0.6",
+ "ruff_text_size 0.0.6",
  "rustc-hash",
  "static_assertions",
  "thin-vec",
@@ -1564,10 +1595,25 @@ version = "0.0.6"
 source = "git+https://github.com/astral-sh/ruff?tag=0.16.0#a2635fd8f39e1d34ce8074cb486809426148f3e9"
 dependencies = [
  "itertools",
- "ruff_source_file",
- "ruff_text_size",
+ "ruff_source_file 0.0.6",
+ "ruff_text_size 0.0.6",
  "rustc-hash",
  "unicode-ident",
+]
+
+[[package]]
+name = "ruff_python_trivia"
+version = "0.0.23"
+source = "git+https://github.com/astral-sh/ruff?tag=0.17.6#a7ba68b4919e56b6af949a42b2da38fe4eec67a9"
+dependencies = [
+ "bstr",
+ "itertools",
+ "memchr",
+ "ruff_source_file 0.0.23",
+ "ruff_text_size 0.0.23",
+ "rustc-hash",
+ "unicode-ident",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -1576,7 +1622,16 @@ version = "0.0.6"
 source = "git+https://github.com/astral-sh/ruff?tag=0.16.0#a2635fd8f39e1d34ce8074cb486809426148f3e9"
 dependencies = [
  "memchr",
- "ruff_text_size",
+ "ruff_text_size 0.0.6",
+]
+
+[[package]]
+name = "ruff_source_file"
+version = "0.0.23"
+source = "git+https://github.com/astral-sh/ruff?tag=0.17.6#a7ba68b4919e56b6af949a42b2da38fe4eec67a9"
+dependencies = [
+ "memchr",
+ "ruff_text_size 0.0.23",
 ]
 
 [[package]]
@@ -1586,6 +1641,11 @@ source = "git+https://github.com/astral-sh/ruff?tag=0.16.0#a2635fd8f39e1d34ce807
 dependencies = [
  "get-size2",
 ]
+
+[[package]]
+name = "ruff_text_size"
+version = "0.0.23"
+source = "git+https://github.com/astral-sh/ruff?tag=0.17.6#a7ba68b4919e56b6af949a42b2da38fe4eec67a9"
 
 [[package]]
 name = "rustc-demangle"
@@ -2118,10 +2178,10 @@ dependencies = [
  "log",
  "rayon",
  "rmp-serde",
- "ruff_python_ast",
+ "ruff_python_ast 0.0.23",
  "ruff_python_parser",
- "ruff_source_file",
- "ruff_text_size",
+ "ruff_source_file 0.0.6",
+ "ruff_text_size 0.0.6",
  "salsa",
  "serde",
  "serde_json",

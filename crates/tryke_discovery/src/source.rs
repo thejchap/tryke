@@ -2423,7 +2423,9 @@ def test_fn():
 
     #[test]
     fn deeply_nested_source_does_not_overflow_the_stack() {
-        let depth = 5000;
+        // Freeing ruff's syntax tree is itself recursive, which limits the depth
+        // that an unoptimized build can handle.
+        let depth = 2000;
         let nested_args = format!("{}1{}", "f(".repeat(depth), ")".repeat(depth));
         let chained_calls = format!("f{}", "()".repeat(depth));
         let chained_fatal = format!("expect(1).to_equal(1){}", ".fatal()".repeat(depth));

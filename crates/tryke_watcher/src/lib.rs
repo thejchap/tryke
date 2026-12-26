@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -285,16 +285,25 @@ struct ChangeFilter {
 
 impl ChangeFilter {
     fn filter(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        // Files that left with a folder must be reported again if they return,
+        // even unchanged.
+        let removed_folders: HashSet<&Path> = paths
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| !is_python(path) && !path.exists())
+            .collect();
+        if !removed_folders.is_empty() {
+            self.last_seen
+                .retain(|seen, _| !seen.ancestors().any(|path| removed_folders.contains(path)));
+        }
+
         let mut changed = Vec::with_capacity(paths.len());
         for path in paths {
-            let current = FileSignature::from_path(path);
-            if current.is_none() && !is_python(path) {
-                // Files that left with a folder must be reported again if they
-                // return, even unchanged.
-                self.last_seen.retain(|seen, _| !seen.starts_with(path));
+            if removed_folders.contains(path.as_path()) {
                 changed.push(path.clone());
                 continue;
             }
+            let current = FileSignature::from_path(path);
             if self
                 .last_seen
                 .get(path)

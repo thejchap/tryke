@@ -19,7 +19,6 @@ fn match_body() -> &'static str {
      \x20       expect(1).to_equal(1)\n"
 }
 
-#[cfg(unix)]
 /// One test that atomically publishes its worker PID and, while a `hold`
 /// file exists at the project root, blocks so signals interrupt it mid-run.
 fn pid_marker_body() -> &'static str {
@@ -96,7 +95,6 @@ impl ServerSession {
         })
     }
 
-    #[cfg(unix)]
     /// Wait for the fixture's atomically written `worker.pid` and record it
     /// so failure cleanup can kill a worker the parent leaked.
     fn wait_for_worker_pid(&mut self) -> io::Result<u32> {
@@ -196,13 +194,26 @@ impl Drop for ServerSession {
         if let Some(pid) = self.worker_pid
             && process_alive(pid)
         {
-            let _ = Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
+            let pid = pid.to_string();
+            let _ = if cfg!(windows) {
+                Command::new("taskkill").args(["/F", "/PID", &pid]).status()
+            } else {
+                Command::new("kill").args(["-KILL", &pid]).status()
+            };
         }
     }
 }
 
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    let output = Command::new("tasklist")
+        .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+        .output()
+        .expect("run tasklist");
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+}
+
+#[cfg(not(windows))]
 fn process_alive(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -211,7 +222,6 @@ fn process_alive(pid: u32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-#[cfg(unix)]
 fn pid_marker_project(hold: bool) -> io::Result<TestProject> {
     let project = TestProject::with_files([("test_pid.py", pid_marker_body())])?;
     if hold {
@@ -273,7 +283,6 @@ fn test_sigterm_reaps_active_worker() -> io::Result<()> {
     assert_sigterm_reaps_worker(&mut session, worker_pid)
 }
 
-#[cfg(unix)]
 #[test]
 fn cancel_ends_only_the_named_run_and_keeps_the_server() -> io::Result<()> {
     let mut session = ServerSession::spawn_for("server", pid_marker_project(true)?)?;
@@ -308,30 +317,40 @@ fn cancel_ends_only_the_named_run_and_keeps_the_server() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
-fn cancel_kills_a_running_test_and_the_next_run_passes() -> io::Result<()> {
+fn cancel_kills_a_running_test_and_the_next_runs_pass() -> io::Result<()> {
     let mut session = ServerSession::spawn_for("server", pid_marker_project(true)?)?;
     session.send(r#"{"jsonrpc":"2.0","id":1,"method":"run","params":{"run_id":"r"}}"#)?;
     let worker_pid = session.wait_for_worker_pid()?;
+    session.send(r#"{"jsonrpc":"2.0","id":2,"method":"run","params":{"run_id":"queued"}}"#)?;
+    assert!(process_alive(worker_pid), "worker exited before the cancel");
 
-    session.send(r#"{"jsonrpc":"2.0","id":2,"method":"cancel","params":{"run_id":"r"}}"#)?;
+    session.send(r#"{"jsonrpc":"2.0","id":3,"method":"cancel","params":{"run_id":"r"}}"#)?;
     let accepted = session.read_response();
     assert_eq!(accepted["result"]["accepted"], true, "{accepted}");
     let run = session.read_response();
     assert_eq!(run["id"], 1, "{run}");
     assert_eq!(run["result"]["cancelled"], true, "{run}");
+    // A Windows venv's python.exe starts the real interpreter as a child,
+    // which may exit just after the process the server killed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cfg!(windows) && process_alive(worker_pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
     assert!(
         !process_alive(worker_pid),
         "worker {worker_pid} outlived its cancelled run"
     );
 
-    // Same server and same run ID, now that the first run has answered.
+    // The queued run survives, and the cancelled run's ID can be used again.
     std::fs::remove_file(session._project.root().join("hold"))?;
-    session.send(r#"{"jsonrpc":"2.0","id":3,"method":"run","params":{"run_id":"r"}}"#)?;
-    let run = session.read_response();
-    assert_eq!(run["result"]["cancelled"], false, "{run}");
-    assert_eq!(run["result"]["summary"]["passed"], 1, "{run}");
+    session.send(r#"{"jsonrpc":"2.0","id":4,"method":"run","params":{"run_id":"r"}}"#)?;
+    for id in [2, 4] {
+        let run = session.read_response();
+        assert_eq!(run["id"], id, "{run}");
+        assert_eq!(run["result"]["cancelled"], false, "{run}");
+        assert_eq!(run["result"]["summary"]["passed"], 1, "{run}");
+    }
     Ok(())
 }
 

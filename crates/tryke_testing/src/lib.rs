@@ -5,6 +5,8 @@
 //! layout and Windows-vs-Unix fallback are easy to get wrong in only one
 //! place).
 
+pub mod edits;
+
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},

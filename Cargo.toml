@@ -24,6 +24,10 @@ ruff_python_parser = { git = "https://github.com/astral-sh/ruff", tag = "0.16.0"
 ruff_source_file = { git = "https://github.com/astral-sh/ruff", tag = "0.16.0" }
 ruff_text_size = { git = "https://github.com/astral-sh/ruff", tag = "0.16.0" }
 rayon = "1"
+proptest = { version = "1.12", default-features = false, features = [
+  "bit-set",
+  "std",
+] }
 miette = { version = "7", features = ["fancy"] }
 owo-colors = { version = "4", features = ["supports-color"] }
 serde = { version = "1", features = ["derive"] }

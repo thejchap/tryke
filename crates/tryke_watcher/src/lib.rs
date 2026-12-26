@@ -98,33 +98,43 @@ fn is_python(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "py")
 }
 
-/// Keeps Python files, plus any path that no longer exists: moving a folder
-/// away reports only the folder, not the files that went with it.
+/// Keeps Python files and folders. Moving or replacing a folder reports only
+/// the folder, not the files that went with it. A path that no longer exists
+/// may have been a folder.
 fn relevant_paths(
     paths: impl IntoIterator<Item = PathBuf>,
     is_ignored: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
     paths
         .into_iter()
-        .filter(|path| is_python(path) || !path.exists())
+        .filter(|path| is_python(path) || !path.is_file())
         .filter(|path| !is_ignored(path))
         .collect()
 }
 
-/// Returns every file under `folder` that a full discovery scan would consider.
+/// Returns every file under `folders` that a full discovery scan would consider.
 ///
 /// The walk starts at `root` because a walk always enters the folder it starts
-/// at, even one that a full scan skips for being hidden.
-fn files_in_folder(
+/// at, even one that a full scan skips for being hidden. One walk covers all
+/// folders, so that adding many together stays fast.
+fn files_in_folders(
     root: &Path,
-    folder: &Path,
+    folders: HashSet<PathBuf>,
     is_skipped: impl Fn(&Path) -> bool + Send + Sync + 'static,
 ) -> Vec<PathBuf> {
-    let folder = folder.to_path_buf();
+    if folders.is_empty() {
+        return Vec::new();
+    }
+    let parents: HashSet<PathBuf> = folders
+        .iter()
+        .flat_map(|folder| folder.ancestors().map(Path::to_path_buf))
+        .collect();
     WalkBuilder::new(root)
         .filter_entry(move |entry| {
             let path = entry.path();
-            (folder.starts_with(path) || path.starts_with(&folder)) && !is_skipped(path)
+            let is_wanted =
+                parents.contains(path) || path.ancestors().any(|path| folders.contains(path));
+            is_wanted && !is_skipped(path)
         })
         .build()
         .filter_map(Result::ok)
@@ -176,16 +186,21 @@ impl FileWatcher {
         let debouncer = new_debouncer_opt(config, move |result: DebounceEventResult| {
             let event = match result {
                 Ok(DebouncedEventBatch::Events(events)) => {
-                    let mut paths = Vec::new();
-                    for DebouncedEvent { path, .. } in events {
-                        // Linux subscribes to a new folder only after it
-                        // appears, so files saved straight into it produce no
-                        // event of their own. Other platforms report them.
-                        if cfg!(target_os = "linux") && path.is_dir() && !is_skipped_folder(&path) {
-                            let is_skipped = is_skipped_folder.clone();
-                            paths.extend(files_in_folder(&walk_root, &path, is_skipped));
-                        }
-                        paths.push(path);
+                    let mut paths: Vec<PathBuf> = events
+                        .into_iter()
+                        .map(|DebouncedEvent { path, .. }| path)
+                        .collect();
+                    // Linux subscribes to a new folder only after it appears,
+                    // so files saved straight into it produce no event of
+                    // their own. Other platforms report them.
+                    if cfg!(target_os = "linux") {
+                        let folders = paths
+                            .iter()
+                            .filter(|path| path.is_dir() && !is_skipped_folder(path))
+                            .cloned()
+                            .collect();
+                        let is_skipped = is_skipped_folder.clone();
+                        paths.extend(files_in_folders(&walk_root, folders, is_skipped));
                     }
                     WatchEvent::Paths(relevant_paths(paths, |path| {
                         if is_python(path) {
@@ -287,19 +302,20 @@ impl ChangeFilter {
     fn filter(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {
         // Files that left with a folder must be reported again if they return,
         // even unchanged.
-        let removed_folders: HashSet<&Path> = paths
+        let folders: HashSet<&Path> = paths
             .iter()
             .map(PathBuf::as_path)
-            .filter(|path| !is_python(path) && !path.exists())
+            .filter(|path| !is_python(path))
             .collect();
-        if !removed_folders.is_empty() {
-            self.last_seen
-                .retain(|seen, _| !seen.ancestors().any(|path| removed_folders.contains(path)));
+        if !folders.is_empty() {
+            self.last_seen.retain(|seen, _| {
+                !seen.ancestors().any(|path| folders.contains(path)) || seen.exists()
+            });
         }
 
         let mut changed = Vec::with_capacity(paths.len());
         for path in paths {
-            if removed_folders.contains(path.as_path()) {
+            if folders.contains(path.as_path()) {
                 changed.push(path.clone());
                 continue;
             }
@@ -395,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn files_in_folder_lists_nested_files_and_skips_ignored_folders() {
+    fn files_in_folders_lists_nested_files_and_skips_ignored_folders() {
         let directory = tempfile::tempdir().expect("tempdir");
         let package = directory.path().join("package");
         let module = package.join("nested/module.py");
@@ -408,7 +424,11 @@ mod tests {
         }
 
         let list = |folder: &Path| {
-            files_in_folder(directory.path(), folder, |path| path.ends_with("ignored"))
+            files_in_folders(
+                directory.path(),
+                HashSet::from([folder.to_path_buf()]),
+                |path| path.ends_with("ignored"),
+            )
         };
 
         assert_eq!(list(&package), [module]);
@@ -475,7 +495,7 @@ mod tests {
                 .await
                 .expect("no change reported")
                 .expect("queue error");
-            let mut expected = vec![from.clone(), to.join("core.py")];
+            let mut expected = vec![from.clone(), to.clone(), to.join("core.py")];
             expected.sort();
             assert_eq!(batch, Some(FileChangeBatch::Paths(expected)));
         }
@@ -558,14 +578,18 @@ mod tests {
         fs::write(generated.join("skipped.py"), "").expect("write");
         fs::rename(&generated, root.join("generated")).expect("move folder");
 
-        let batch = tokio::time::timeout(Duration::from_secs(5), watcher.next_batch())
-            .await
-            .expect("no change reported")
-            .expect("queue error");
-        assert_eq!(
-            batch,
-            Some(FileChangeBatch::Paths(vec![root.join("generated/keep.py")]))
-        );
+        let mut reported = Vec::new();
+        while !reported.contains(&root.join("generated")) {
+            let batch = tokio::time::timeout(Duration::from_secs(5), watcher.next_batch())
+                .await
+                .expect("no change reported")
+                .expect("queue error");
+            if let Some(FileChangeBatch::Paths(paths)) = batch {
+                reported.extend(paths);
+            }
+        }
+        reported.retain(|path| is_python(path));
+        assert_eq!(reported, [root.join("generated/keep.py")]);
     }
 
     // Only Linux can leave a folder unwatched after dropping events.

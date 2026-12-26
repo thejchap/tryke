@@ -519,12 +519,12 @@ impl Discoverer {
 
     /// Applies eligible project-local Python changes and returns their impact.
     ///
-    /// A path that no longer exists also stands for the known files below it,
-    /// because moving a folder away reports only the folder.
+    /// A folder also stands for the known files that are gone from it, because
+    /// moving or replacing a folder reports only the folder.
     pub fn apply_changes(&mut self, paths: &[PathBuf]) -> ChangeImpact {
         let ignore = super::build_change_set_ignore(&self.root, &self.excludes);
         let mut paths: BTreeSet<PathBuf> = self.filter_in_root(paths).into_iter().collect();
-        paths.extend(self.known_files_below_missing(&paths));
+        paths.extend(self.files_gone_from_folders(&paths));
         let paths = paths
             .into_iter()
             .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
@@ -550,18 +550,18 @@ impl Discoverer {
 
     /// Checks each known file once, so that deleting many files together stays
     /// fast.
-    fn known_files_below_missing(&self, paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
-        let missing: HashSet<&Path> = paths
+    fn files_gone_from_folders(&self, paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        let folders: HashSet<&Path> = paths
             .iter()
             .map(PathBuf::as_path)
-            .filter(|path| !path.exists())
+            .filter(|path| !path.is_file())
             .collect();
-        if missing.is_empty() {
+        if folders.is_empty() {
             return Vec::new();
         }
         self.project_files
             .iter()
-            .filter(|file| file.ancestors().any(|path| missing.contains(path)))
+            .filter(|file| file.ancestors().any(|path| folders.contains(path)) && !file.exists())
             .cloned()
             .collect()
     }
@@ -1088,6 +1088,32 @@ mod tests {
 
         assert_eq!(names(&impact.affected_tests), ["uses_core"]);
         assert_eq!(names(&discoverer.tests()), ["unrelated", "uses_core"]);
+    }
+
+    #[test]
+    fn apply_changes_removes_files_missing_from_a_replaced_folder() {
+        let dir = make_project(&[
+            (
+                "test_a.py",
+                "import pkg.core\n@test\ndef uses_core(): pass\n",
+            ),
+            ("pkg/core.py", "VALUE = 1\n"),
+            ("pkg/test_kept.py", "@test\ndef kept(): pass\n"),
+        ]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+
+        // Only the folder is reported when another one takes its place.
+        dir.remove_file("pkg/core.py").expect("remove core");
+        let impact = discoverer.apply_changes(&[dir.root().join("pkg")]);
+
+        let names: Vec<&str> = impact
+            .affected_tests
+            .iter()
+            .map(|test| test.name.as_str())
+            .collect();
+        assert_eq!(names, ["uses_core"]);
+        assert_eq!(discoverer.tests().len(), 2);
     }
 
     #[test]

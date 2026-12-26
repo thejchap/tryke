@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -90,7 +91,7 @@ fn relevant_paths(
 /// subscribed to it, which produce no event of their own.
 ///
 /// Known folders are not listed again: listing a folder opens it, which can
-/// itself be reported as an event and would repeat forever. The creation time
+/// itself be reported as an event and would repeat forever. The timestamp
 /// distinguishes a folder that was deleted and recreated between two events.
 struct KnownFolders(HashMap<PathBuf, Option<SystemTime>>);
 
@@ -102,14 +103,18 @@ impl KnownFolders {
             .build()
             .filter_map(Result::ok)
             .filter(is_folder)
-            .map(|entry| (entry.path().to_path_buf(), created(entry.path())))
+            .map(|entry| (entry.path().to_path_buf(), timestamp(entry.path())))
             .collect();
         Self(folders)
     }
 
     /// If `path` is a folder not seen before, returns every file inside it
     /// that a full discovery scan would consider.
-    fn files_in_new_folder(&mut self, path: &Path) -> Vec<PathBuf> {
+    fn files_in_new_folder(
+        &mut self,
+        path: &Path,
+        is_ignored: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Vec<PathBuf> {
         if !path.is_dir() {
             self.0.remove(path);
             return Vec::new();
@@ -117,15 +122,19 @@ impl KnownFolders {
         if self
             .0
             .get(path)
-            .is_some_and(|known| *known == created(path))
+            .is_some_and(|known| *known == timestamp(path))
         {
             return Vec::new();
         }
         let mut files = Vec::new();
-        for entry in WalkBuilder::new(path).build().filter_map(Result::ok) {
+        let entries = WalkBuilder::new(path)
+            .filter_entry(move |entry| !is_ignored(entry.path()))
+            .build()
+            .filter_map(Result::ok);
+        for entry in entries {
             if is_folder(&entry) {
-                let created = created(entry.path());
-                self.0.insert(entry.into_path(), created);
+                let timestamp = timestamp(entry.path());
+                self.0.insert(entry.into_path(), timestamp);
             } else {
                 files.push(entry.into_path());
             }
@@ -138,8 +147,12 @@ fn is_folder(entry: &DirEntry) -> bool {
     entry.file_type().is_some_and(|kind| kind.is_dir())
 }
 
-fn created(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.created().ok()
+/// The folder's creation time or, where the filesystem does not record one,
+/// its modification time. The latter also changes when an entry is added, which
+/// can cause an extra rerun but never a missed one.
+fn timestamp(path: &Path) -> Option<SystemTime> {
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata.created().or_else(|_| metadata.modified()).ok()
 }
 
 /// Watches a project for meaningful Python file changes.
@@ -158,7 +171,7 @@ impl FileWatcher {
     /// Returns an error if the watcher cannot be created or subscribed to
     /// `root`.
     pub fn spawn(root: &Path, excludes: &[String]) -> anyhow::Result<Self> {
-        let gitignore = build_change_set_ignore(root, excludes);
+        let gitignore = Arc::new(build_change_set_ignore(root, excludes));
         let is_ignored = move |path: &Path| {
             gitignore
                 .matched_path_or_any_parents(path, path.is_dir())
@@ -172,7 +185,9 @@ impl FileWatcher {
                     let mut paths = Vec::new();
                     for DebouncedEvent { path, .. } in events {
                         if !is_ignored(&path) {
-                            paths.extend(known_folders.files_in_new_folder(&path));
+                            paths.extend(
+                                known_folders.files_in_new_folder(&path, is_ignored.clone()),
+                            );
                             paths.push(path);
                         }
                     }
@@ -330,26 +345,48 @@ mod tests {
         let existing = root.join("existing");
         fs::create_dir(&existing).expect("create existing folder");
         fs::write(existing.join("old.py"), "").expect("write");
-        let mut folders = KnownFolders::scan(root, |_| false);
-        assert!(folders.files_in_new_folder(&existing).is_empty());
+        let is_ignored = |path: &Path| path.ends_with("ignored");
+        let mut folders = KnownFolders::scan(root, is_ignored);
+        let mut list = |path: &Path| folders.files_in_new_folder(path, is_ignored);
+        assert!(list(&existing).is_empty());
 
         let package = root.join("package");
         let nested = package.join("nested");
         let module = nested.join("module.py");
+        let ignored = package.join("ignored");
         fs::create_dir_all(&nested).expect("create package");
+        fs::create_dir_all(&ignored).expect("create ignored folder");
         fs::write(&module, "").expect("write");
-        assert_eq!(
-            folders.files_in_new_folder(&package),
-            std::slice::from_ref(&module)
-        );
-        assert!(folders.files_in_new_folder(&package).is_empty());
-        assert!(folders.files_in_new_folder(&nested).is_empty());
+        fs::write(ignored.join("skipped.py"), "").expect("write");
+        assert_eq!(list(&package), std::slice::from_ref(&module));
+        assert!(list(&package).is_empty());
+        assert!(list(&nested).is_empty());
 
         fs::remove_dir_all(&package).expect("remove package");
-        assert!(folders.files_in_new_folder(&package).is_empty());
+        assert!(list(&package).is_empty());
         fs::create_dir_all(&nested).expect("recreate package");
         fs::write(&module, "").expect("write");
-        assert_eq!(folders.files_in_new_folder(&package), [module]);
+        assert_eq!(list(&package), [module]);
+    }
+
+    // Windows can give a recreated folder its old creation time. Only Linux
+    // relies on listing: elsewhere the OS reports files in new folders itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_in_new_folder_notices_recreation_without_seeing_the_deletion() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let package = directory.path().join("package");
+        let module = package.join("module.py");
+        fs::create_dir(&package).expect("create package");
+        let mut folders = KnownFolders::scan(directory.path(), |_| false);
+
+        // Timestamps advance in steps of a few milliseconds.
+        std::thread::sleep(Duration::from_millis(50));
+        fs::remove_dir(&package).expect("remove package");
+        fs::create_dir(&package).expect("recreate package");
+        fs::write(&module, "").expect("write");
+
+        assert_eq!(folders.files_in_new_folder(&package, |_| false), [module]);
     }
 
     #[tokio::test]

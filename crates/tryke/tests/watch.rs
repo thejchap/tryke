@@ -87,19 +87,29 @@ impl WatchSession {
     }
 
     /// IDs of the tests that finished in the next run, or `None` when no run
-    /// completes within `timeout`.
+    /// starts within `timeout`. A run that has started must complete.
     fn next_run(&self, timeout: Duration) -> io::Result<Option<BTreeSet<String>>> {
         let mut finished = BTreeSet::new();
+        let mut started = false;
         loop {
+            let timeout = if started { RUN_TIMEOUT } else { timeout };
             let line = match self.lines.recv_timeout(timeout) {
                 Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) if started => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "a watch run started but did not complete",
+                    ));
+                }
                 Err(RecvTimeoutError::Timeout) => return Ok(None),
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::other("watch mode exited"));
                 }
             };
             let event: serde_json::Value = serde_json::from_str(&line)?;
-            if event["event"] == "test_complete" {
+            if event["event"] == "run_start" {
+                started = true;
+            } else if event["event"] == "test_complete" {
                 let test = &event["result"]["test"];
                 let path = test["file_path"].as_str().unwrap_or_default();
                 let name = test["name"].as_str().unwrap_or_default();

@@ -408,6 +408,37 @@ mod tests {
         assert_eq!(batch, FileChangeBatch::Paths(vec![path]));
     }
 
+    // Only Linux can leave a folder unwatched after dropping events.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rescan_restores_missing_subscriptions() {
+        for discard in [false, true] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let root = directory.path().canonicalize().expect("canonicalize");
+            let mut watcher = FileWatcher::spawn(&root, &[]).expect("watch");
+            watcher.debouncer.watcher().unwatch(&root).expect("unwatch");
+
+            let (events, queue) = ChangeQueue::channel();
+            let changes = std::mem::replace(&mut watcher.changes, queue);
+            assert!(events.send(WatchEvent::Rescan).is_ok());
+            if discard {
+                watcher.discard_pending().expect("discard");
+            } else {
+                let batch = watcher.next_batch().await.expect("queue error");
+                assert_eq!(batch, Some(FileChangeBatch::Rescan));
+            }
+            watcher.changes = changes;
+
+            let edited = root.join("edited.py");
+            fs::write(&edited, "x = 1").expect("edit");
+            let batch = tokio::time::timeout(Duration::from_secs(10), watcher.next_batch())
+                .await
+                .expect("no change reported")
+                .expect("queue error");
+            assert_eq!(batch, Some(FileChangeBatch::Paths(vec![edited])));
+        }
+    }
+
     #[tokio::test]
     async fn change_queue_reports_one_rescan_and_forgets_signatures() {
         let directory = tempfile::tempdir().expect("tempdir");

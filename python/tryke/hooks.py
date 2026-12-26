@@ -591,6 +591,5 @@ class HookExecutor:
     def finalize(self) -> None:
         """Run per-scope teardown. Called by the worker after the last test."""
         with self._teardown():
-            self._resolver.teardown_scope_generators()
             self._resolver.clear_all()
             self._resolver.close_shared_loop()

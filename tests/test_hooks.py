@@ -911,6 +911,38 @@ with describe("async fixtures in HookExecutor"):
         resolver.teardown_test_generators()
         expect(close_called, "async gen aclose reached finally block").to_be_truthy()
 
+    @test(name="interrupted setup tears down dependents before their scope fixture")
+    def test_interrupted_setup_teardown_order() -> None:
+        log: list[str] = []
+
+        @fixture(per="scope")
+        def scoped() -> Generator[str, None, None]:
+            yield "scoped"
+            log.append("scoped")
+
+        @fixture
+        async def dependent(
+            value: str = Depends(scoped),
+        ) -> AsyncGenerator[str, None]:
+            yield value
+            log.append("dependent")
+
+        @fixture
+        def interrupted() -> None:
+            raise KeyboardInterrupt
+
+        executor = HookExecutor()
+        for line, fn in enumerate((scoped, dependent, interrupted)):
+            executor.register_fixture(fn, groups=[], line_number=line)
+
+        def test_fn() -> None: ...
+
+        expect(lambda: executor.run_test(test_fn, groups=[])).to_raise(
+            KeyboardInterrupt
+        )
+        executor.finalize()
+        expect(log).to_equal(["dependent", "scoped"])
+
 
 with describe("Depends typing"):
 

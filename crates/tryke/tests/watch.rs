@@ -79,8 +79,8 @@ impl WatchSession {
         Ok(finished)
     }
 
-    /// Discard runs until none arrives for a while. Workers opening a file
-    /// can trigger an extra run, which must not be credited to the next edit.
+    /// Discard runs until none arrives for a while. One save can arrive as
+    /// several events, and a late run must not be credited to the next edit.
     fn settle(&self) -> io::Result<()> {
         while self.next_run(Duration::from_millis(500))?.is_some() {}
         Ok(())

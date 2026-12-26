@@ -530,12 +530,12 @@ impl Discoverer {
             return ChangeImpact::default();
         }
 
-        let affected_modules = self.affected_modules(&paths);
         // A deleted or shadowed file loses its importers during the update, so
         // collect them from the old graph as well as the new one.
         let mut affected_files = self.affected_files(&paths);
         self.rediscover_changed(&paths);
         affected_files.extend(self.affected_files(&paths));
+        let affected_modules = self.modules_in(&affected_files);
         let affected_tests = self.tests_in(&affected_files);
         ChangeImpact {
             paths,
@@ -645,11 +645,7 @@ impl Discoverer {
     pub fn affected_modules(&self, changed: &[PathBuf]) -> Vec<String> {
         let changed = Self::canonicalize_paths(changed);
         let affected = self.import_graph.affected_files(&changed);
-        let mut modules: Vec<String> = affected
-            .iter()
-            .map(|p| crate::path_to_module(&self.root, p))
-            .collect();
-        modules.sort();
+        let modules = self.modules_in(&affected);
         debug!(
             "Affected_modules: {:?} → {:?}",
             changed
@@ -673,6 +669,15 @@ impl Discoverer {
             tests.len()
         );
         tests
+    }
+
+    fn modules_in(&self, files: &HashSet<PathBuf>) -> Vec<String> {
+        let mut modules: Vec<String> = files
+            .iter()
+            .map(|p| crate::path_to_module(&self.root, p))
+            .collect();
+        modules.sort();
+        modules
     }
 
     fn tests_in(&self, files: &HashSet<PathBuf>) -> Vec<TestItem> {
@@ -1050,23 +1055,29 @@ mod tests {
         let mut discoverer = make_discoverer(dir.root(), &[], None);
         discoverer.rediscover();
         let helper = dir.root().join("helper.py");
-        let mut affected_names = || {
-            discoverer
-                .apply_changes(std::slice::from_ref(&helper))
+        let mut assert_impact = |action: &str| {
+            let impact = discoverer.apply_changes(std::slice::from_ref(&helper));
+            let tests: Vec<&str> = impact
                 .affected_tests
-                .into_iter()
-                .map(|test| test.name)
-                .collect::<Vec<_>>()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert_eq!(tests, ["uses_helper"], "after {action}");
+            assert_eq!(
+                impact.affected_modules,
+                ["helper", "test_a"],
+                "after {action}"
+            );
         };
 
         fs::write(&helper, "VALUE = 1\n").expect("create helper");
-        assert_eq!(affected_names(), ["uses_helper"], "after create");
+        assert_impact("create");
         fs::write(&helper, "VALUE = 22\n").expect("edit helper");
-        assert_eq!(affected_names(), ["uses_helper"], "after edit");
+        assert_impact("edit");
         fs::remove_file(&helper).expect("delete helper");
-        assert_eq!(affected_names(), ["uses_helper"], "after delete");
+        assert_impact("delete");
         fs::write(&helper, "VALUE = 1\n").expect("recreate helper");
-        assert_eq!(affected_names(), ["uses_helper"], "after recreate");
+        assert_impact("recreate");
     }
 
     #[test]

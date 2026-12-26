@@ -7,9 +7,10 @@ use std::{
 
 use ignore::{DirEntry, WalkBuilder};
 use log::debug;
-use notify::RecommendedWatcher;
+use notify::{Config, EventKindMask, RecommendedWatcher};
 use notify_debouncer_mini::{
-    DebounceEventResult, DebouncedEvent, DebouncedEventBatch, Debouncer, new_debouncer,
+    Config as DebouncerConfig, DebounceEventResult, DebouncedEvent, DebouncedEventBatch, Debouncer,
+    new_debouncer_opt,
 };
 use tokio::sync::mpsc;
 use tryke_discovery::build_change_set_ignore;
@@ -89,72 +90,18 @@ fn relevant_paths(
         .collect()
 }
 
-/// Finds files that were saved into a new folder before the OS watcher
-/// subscribed to it, which produce no event of their own.
-///
-/// Known folders are not listed again: listing a folder opens it, which can
-/// itself be reported as an event and would repeat forever. The timestamp
-/// distinguishes a folder that was deleted and recreated between two events.
-struct KnownFolders(HashMap<PathBuf, Option<SystemTime>>);
-
-impl KnownFolders {
-    fn scan(root: &Path, is_ignored: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
-        let folders = WalkBuilder::new(root)
-            .standard_filters(false)
-            .filter_entry(move |entry| entry.depth() == 0 || !is_ignored(entry.path()))
-            .build()
-            .filter_map(Result::ok)
-            .filter(is_folder)
-            .map(|entry| (entry.path().to_path_buf(), timestamp(entry.path())))
-            .collect();
-        Self(folders)
-    }
-
-    /// If `path` is a folder not seen before, returns every file inside it
-    /// that a full discovery scan would consider.
-    fn files_in_new_folder(
-        &mut self,
-        path: &Path,
-        is_ignored: impl Fn(&Path) -> bool + Send + Sync + 'static,
-    ) -> Vec<PathBuf> {
-        if !path.is_dir() {
-            self.0.remove(path);
-            return Vec::new();
-        }
-        if self
-            .0
-            .get(path)
-            .is_some_and(|known| *known == timestamp(path))
-        {
-            return Vec::new();
-        }
-        let mut files = Vec::new();
-        let entries = WalkBuilder::new(path)
-            .filter_entry(move |entry| !is_ignored(entry.path()))
-            .build()
-            .filter_map(Result::ok);
-        for entry in entries {
-            if is_folder(&entry) {
-                let timestamp = timestamp(entry.path());
-                self.0.insert(entry.into_path(), timestamp);
-            } else {
-                files.push(entry.into_path());
-            }
-        }
-        files
-    }
-}
-
-fn is_folder(entry: &DirEntry) -> bool {
-    entry.file_type().is_some_and(|kind| kind.is_dir())
-}
-
-/// The folder's creation time or, where the filesystem does not record one,
-/// its modification time. The latter also changes when an entry is added, which
-/// can cause an extra rerun but never a missed one.
-fn timestamp(path: &Path) -> Option<SystemTime> {
-    let metadata = std::fs::metadata(path).ok()?;
-    metadata.created().or_else(|_| metadata.modified()).ok()
+/// Returns every file under `folder` that a full discovery scan would consider.
+fn files_in_folder(
+    folder: &Path,
+    is_ignored: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> Vec<PathBuf> {
+    WalkBuilder::new(folder)
+        .filter_entry(move |entry| !is_ignored(entry.path()))
+        .build()
+        .filter_map(Result::ok)
+        .map(DirEntry::into_path)
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 /// Watches a project for meaningful Python file changes.
@@ -179,19 +126,25 @@ impl FileWatcher {
                 .matched_path_or_any_parents(path, path.is_dir())
                 .is_ignore()
         };
-        let mut known_folders = KnownFolders::scan(root, is_ignored.clone());
         let (tx, changes) = ChangeQueue::channel();
-        let mut debouncer = new_debouncer(DEBOUNCE_DELAY, move |result: DebounceEventResult| {
+        // Opening a file or folder is not a change. Reporting it would rerun
+        // tests when a worker imports a file, and listing a folder below would
+        // trigger itself.
+        let config = DebouncerConfig::default()
+            .with_timeout(DEBOUNCE_DELAY)
+            .with_notify_config(Config::default().with_event_kinds(EventKindMask::CORE));
+        let mut debouncer = new_debouncer_opt(config, move |result: DebounceEventResult| {
             let event = match result {
                 Ok(DebouncedEventBatch::Events(events)) => {
                     let mut paths = Vec::new();
                     for DebouncedEvent { path, .. } in events {
-                        if !is_ignored(&path) {
-                            paths.extend(
-                                known_folders.files_in_new_folder(&path, is_ignored.clone()),
-                            );
-                            paths.push(path);
+                        // Linux subscribes to a new folder only after it
+                        // appears, so files saved straight into it produce no
+                        // event of their own. Other platforms report them.
+                        if cfg!(target_os = "linux") && path.is_dir() && !is_ignored(&path) {
+                            paths.extend(files_in_folder(&path, is_ignored.clone()));
                         }
+                        paths.push(path);
                     }
                     WatchEvent::Paths(relevant_paths(paths, &is_ignored))
                 }
@@ -346,54 +299,42 @@ mod tests {
     }
 
     #[test]
-    fn files_in_new_folder_lists_each_new_folder_once() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let root = directory.path();
-        let existing = root.join("existing");
-        fs::create_dir(&existing).expect("create existing folder");
-        fs::write(existing.join("old.py"), "").expect("write");
-        let is_ignored = |path: &Path| path.ends_with("ignored");
-        let mut folders = KnownFolders::scan(root, is_ignored);
-        let mut list = |path: &Path| folders.files_in_new_folder(path, is_ignored);
-        assert!(list(&existing).is_empty());
-
-        let package = root.join("package");
-        let nested = package.join("nested");
-        let module = nested.join("module.py");
-        let ignored = package.join("ignored");
-        fs::create_dir_all(&nested).expect("create package");
-        fs::create_dir_all(&ignored).expect("create ignored folder");
-        fs::write(&module, "").expect("write");
-        fs::write(ignored.join("skipped.py"), "").expect("write");
-        assert_eq!(list(&package), std::slice::from_ref(&module));
-        assert!(list(&package).is_empty());
-        assert!(list(&nested).is_empty());
-
-        fs::remove_dir_all(&package).expect("remove package");
-        assert!(list(&package).is_empty());
-        fs::create_dir_all(&nested).expect("recreate package");
-        fs::write(&module, "").expect("write");
-        assert_eq!(list(&package), [module]);
-    }
-
-    // Windows can give a recreated folder its old creation time. Only Linux
-    // relies on listing: elsewhere the OS reports files in new folders itself.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn files_in_new_folder_notices_recreation_without_seeing_the_deletion() {
+    fn files_in_folder_lists_nested_files_and_skips_ignored_folders() {
         let directory = tempfile::tempdir().expect("tempdir");
         let package = directory.path().join("package");
-        let module = package.join("module.py");
-        fs::create_dir(&package).expect("create package");
-        let mut folders = KnownFolders::scan(directory.path(), |_| false);
+        let module = package.join("nested/module.py");
+        let ignored = package.join("ignored/skipped.py");
+        for file in [&module, &ignored] {
+            fs::create_dir_all(file.parent().expect("parent")).expect("create folder");
+            fs::write(file, "").expect("write");
+        }
 
-        // Timestamps advance in steps of a few milliseconds.
-        std::thread::sleep(Duration::from_millis(50));
-        fs::remove_dir(&package).expect("remove package");
-        fs::create_dir(&package).expect("recreate package");
-        fs::write(&module, "").expect("write");
+        let files = files_in_folder(&package, |path| path.ends_with("ignored"));
 
-        assert_eq!(folders.files_in_new_folder(&package, |_| false), [module]);
+        assert_eq!(files, [module]);
+    }
+
+    // Only Linux reports files being opened.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watcher_reports_edits_but_not_reads() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonicalize");
+        let read = root.join("read.py");
+        let edited = root.join("edited.py");
+        fs::write(&read, "x = 1").expect("write");
+        let mut watcher = FileWatcher::spawn(&root, &[]).expect("watch");
+
+        let _ = fs::read(&read).expect("read");
+        std::thread::sleep(DEBOUNCE_DELAY * 4);
+        fs::write(&edited, "x = 1").expect("edit");
+        let batch = tokio::time::timeout(Duration::from_secs(10), watcher.next_batch())
+            .await
+            .expect("no change reported")
+            .expect("queue error")
+            .expect("queue closed");
+
+        assert_eq!(batch.paths, [edited]);
     }
 
     #[tokio::test]

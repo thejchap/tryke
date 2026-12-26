@@ -108,14 +108,14 @@ fn relevant_paths(
 /// Returns every file under `folder` that a full discovery scan would consider.
 fn files_in_folder(
     folder: &Path,
-    is_ignored: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    is_skipped: impl Fn(&Path) -> bool + Send + Sync + 'static,
 ) -> Vec<PathBuf> {
     WalkBuilder::new(folder)
-        .filter_entry(move |entry| !is_ignored(entry.path()))
+        .filter_entry(move |entry| !is_skipped(entry.path()))
         .build()
         .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
         .map(DirEntry::into_path)
-        .filter(|path| path.is_file())
         .collect()
 }
 
@@ -137,10 +137,17 @@ impl FileWatcher {
     /// `root`.
     pub fn spawn(root: &Path, excludes: &[String]) -> anyhow::Result<Self> {
         let gitignore = Arc::new(build_change_set_ignore(root, excludes));
+        // An exclude can re-include a file inside an excluded folder, so skip
+        // whole folders only when no pattern does that.
+        let has_reincludes = gitignore.num_whitelists() > 0;
         let is_ignored = move |path: &Path| {
             gitignore
                 .matched_path_or_any_parents(path, path.is_dir())
                 .is_ignore()
+        };
+        let is_skipped_folder = {
+            let is_ignored = is_ignored.clone();
+            move |path: &Path| !has_reincludes && is_ignored(path)
         };
         let (tx, changes) = ChangeQueue::channel();
         // Opening a file or folder is not a change. Reporting it would rerun
@@ -157,8 +164,13 @@ impl FileWatcher {
                         // Linux subscribes to a new folder only after it
                         // appears, so files saved straight into it produce no
                         // event of their own. Other platforms report them.
-                        if cfg!(target_os = "linux") && path.is_dir() && !is_ignored(&path) {
-                            paths.extend(files_in_folder(&path, is_ignored.clone()));
+                        // Discovery does not follow linked folders.
+                        if cfg!(target_os = "linux")
+                            && path.is_dir()
+                            && !path.is_symlink()
+                            && !is_skipped_folder(&path)
+                        {
+                            paths.extend(files_in_folder(&path, is_skipped_folder.clone()));
                         }
                         paths.push(path);
                     }
@@ -431,6 +443,38 @@ mod tests {
             .expect("deletion was not reported")
             .expect("queue error");
         assert_eq!(batch, deleted);
+    }
+
+    // Only Linux lists new folders.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn new_folders_report_the_files_a_full_scan_would_find() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonicalize");
+        let existing = root.join("existing");
+        fs::create_dir(&existing).expect("create folder");
+        fs::write(existing.join("test_old.py"), "").expect("write");
+        let excludes = ["generated".to_owned(), "!generated/keep.py".to_owned()];
+        let mut watcher = FileWatcher::spawn(&root, &excludes).expect("watch");
+
+        std::os::unix::fs::symlink(&existing, root.join("linked")).expect("link");
+        std::thread::sleep(DEBOUNCE_DELAY * 4);
+        // Moving a filled folder into place reports only the folder.
+        let staging = tempfile::tempdir_in(root.parent().expect("parent")).expect("tempdir");
+        let generated = staging.path().join("generated");
+        fs::create_dir(&generated).expect("create folder");
+        fs::write(generated.join("keep.py"), "").expect("write");
+        fs::write(generated.join("skipped.py"), "").expect("write");
+        fs::rename(&generated, root.join("generated")).expect("move folder");
+
+        let batch = tokio::time::timeout(Duration::from_secs(5), watcher.next_batch())
+            .await
+            .expect("no change reported")
+            .expect("queue error");
+        assert_eq!(
+            batch,
+            Some(FileChangeBatch::Paths(vec![root.join("generated/keep.py")]))
+        );
     }
 
     // Only Linux can leave a folder unwatched after dropping events.

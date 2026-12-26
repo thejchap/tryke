@@ -529,7 +529,7 @@ pub struct ChangedSelectionSummary {
     pub affected_tests: usize,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RunSummary {
     pub passed: usize,
     pub failed: usize,

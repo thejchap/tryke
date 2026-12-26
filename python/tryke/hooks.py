@@ -260,6 +260,23 @@ class DependencyResolver:
         with contextlib.suppress(Exception):
             loop.close()
 
+    def run_async[T](self, awaitable: Awaitable[T]) -> T:
+        """Drive *awaitable* to completion on the shared loop.
+
+        An interrupt stops the loop but leaves its task pending. The task is
+        cancelled here so that it unwinds first, rather than resuming when
+        fixture teardown next runs the loop.
+        """
+        loop = self.shared_loop
+        task = asyncio.ensure_future(awaitable, loop=loop)
+        try:
+            return loop.run_until_complete(task)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    loop.run_until_complete(task)
+
     def resolve(self, fn: _FixtureFn) -> dict[str, Any]:
         """Inspect *fn*'s signature and resolve all ``Depends()`` markers.
 
@@ -325,12 +342,12 @@ class DependencyResolver:
             elif inspect.isasyncgenfunction(fn):
                 agen = fn(**kwargs)
                 loop = self.shared_loop
-                value = loop.run_until_complete(agen.__anext__())
+                value = self.run_async(agen.__anext__())
                 self._active_async_generators.append(
                     _AsyncGenEntry(fn, agen, loop, is_scope, owns_loop=False)
                 )
             elif inspect.iscoroutinefunction(fn):
-                value = self.shared_loop.run_until_complete(fn(**kwargs))
+                value = self.run_async(fn(**kwargs))
             else:
                 value = fn(**kwargs)
 
@@ -470,6 +487,8 @@ class HookExecutor:
         # Every scope visited by run_test — finalize() only tears down
         # per-scope fixtures for scopes that actually had tests run.
         self._visited_scopes: set[tuple[str, ...]] = set()
+        # Read by the worker's SIGINT handler, which must not cut teardown short.
+        self.tearing_down = False
 
     def register_fixture(
         self,
@@ -551,19 +570,27 @@ class HookExecutor:
                 # Drive the test on the resolver's shared loop so the
                 # test body awaits on the same loop that ran any async
                 # fixture setup.
-                self._resolver.shared_loop.run_until_complete(
-                    test_fn(*case_args, **test_kwargs)
-                )
+                self._resolver.run_async(test_fn(*case_args, **test_kwargs))
             else:
                 test_fn(*case_args, **test_kwargs)
         finally:
-            # Teardown per-test generator fixtures in reverse setup order.
-            self._resolver.teardown_test_generators()
-            # Clear per-test cached values.
-            self._resolver.clear_test_cache()
+            with self._teardown():
+                # Teardown per-test generator fixtures in reverse setup order.
+                self._resolver.teardown_test_generators()
+                # Clear per-test cached values.
+                self._resolver.clear_test_cache()
+
+    @contextlib.contextmanager
+    def _teardown(self) -> Generator[None, None, None]:
+        self.tearing_down = True
+        try:
+            yield
+        finally:
+            self.tearing_down = False
 
     def finalize(self) -> None:
         """Run per-scope teardown. Called by the worker after the last test."""
-        self._resolver.teardown_scope_generators()
-        self._resolver.clear_all()
-        self._resolver.close_shared_loop()
+        with self._teardown():
+            self._resolver.teardown_scope_generators()
+            self._resolver.clear_all()
+            self._resolver.close_shared_loop()

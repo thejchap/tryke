@@ -71,6 +71,7 @@ pub struct WorkerPool {
 pub struct WorkerRun {
     results: UnboundedReceiverStream<TestResult>,
     cancel: CancellationToken,
+    abort: CancellationToken,
 }
 
 impl Stream for WorkerRun {
@@ -97,6 +98,17 @@ impl WorkerRun {
     pub async fn stop(&mut self) {
         self.cancel.cancel();
         while self.results.next().await.is_some() {}
+    }
+
+    /// Stops the run now by interrupting every started unit.
+    ///
+    /// Unlike [`Self::stop`], this does not wait for running tests. Fixture
+    /// teardown gets two seconds, after which the interpreter is killed; on
+    /// Windows it is killed at once. The interpreters are gone when this
+    /// returns, and each affected worker spawns a new one for its next unit.
+    pub async fn abort(&mut self) {
+        self.abort.cancel();
+        self.stop().await;
     }
 }
 
@@ -191,6 +203,7 @@ impl WorkerPool {
     pub fn submit(&self, units: Vec<WorkUnit>) -> Result<WorkerRun> {
         let (stream_tx, stream_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
+        let abort = CancellationToken::new();
 
         for unit in units {
             // `try_send`, not `send_blocking`: every caller is async, and
@@ -201,6 +214,7 @@ impl WorkerPool {
                 unit,
                 result_tx: stream_tx.clone(),
                 cancel: cancel.clone(),
+                abort: abort.clone(),
             });
             if sent.is_err() {
                 cancel.cancel();
@@ -211,6 +225,7 @@ impl WorkerPool {
         Ok(WorkerRun {
             results: UnboundedReceiverStream::new(stream_rx),
             cancel,
+            abort,
         })
     }
 

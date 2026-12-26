@@ -46,6 +46,13 @@ just trusts the incoming list and does not re-parse source.
    and only that active unit's metadata is replayed after a crash.
    `importlib.reload` is not used; a clean interpreter is the only
    reliable way to drop classes and closures captured under old definitions.
+
+## Stopping mid-test
+
+To cancel a run, the runner sends SIGINT and closes stdin. The interrupt
+raises `KeyboardInterrupt` in the running test, and the worker tears down
+every live fixture before it exits. The runner kills a worker that takes too
+long. Windows has no such signal, so there the runner kills it at once.
 """
 
 from __future__ import annotations
@@ -56,6 +63,7 @@ import io
 import json
 import logging
 import os
+import signal
 import sys
 import traceback
 from typing import (
@@ -89,7 +97,7 @@ from tryke.runner import (
 tryke_guard.__TRYKE_TESTING__ = True
 
 if TYPE_CHECKING:
-    from types import ModuleType
+    from types import FrameType, ModuleType
     from typing import TextIO
 
     from tryke.hooks import HookExecutor
@@ -149,9 +157,38 @@ class Worker:
         self._hook_metadata: dict[str, list[HookInfo]] = {}
         # Hook executors cached per module.
         self._executors: dict[str, HookExecutor] = {}
+        self._running_test = False
+        # Set by an interrupt that arrived while no test could receive it.
+        self._interrupted = False
 
     def run(self) -> None:
+        try:
+            self._serve()
+        except KeyboardInterrupt:
+            self._finalize_all()
+            raise
+        self._finalize_all()
+
+    def on_interrupt(self, _signum: int, _frame: FrameType | None) -> None:
+        """Interrupt the running test, but let fixture teardown finish."""
+        if self._running_test and not any(
+            executor.tearing_down for executor in self._executors.values()
+        ):
+            raise KeyboardInterrupt
+        self._interrupted = True
+
+    def _finalize_all(self) -> None:
+        """Tear down fixtures left over from a unit that did not finish."""
+        for module_name, executor in self._executors.items():
+            try:
+                executor.finalize()
+            except Exception:  # noqa: BLE001
+                _log.exception("fixture teardown failed: module=%s", module_name)
+
+    def _serve(self) -> None:
         for raw in self._input:
+            if self._interrupted:
+                return
             line = raw.strip()
             if not line:
                 continue
@@ -175,7 +212,11 @@ class Worker:
             params = req.get("params") or {}
 
             try:
-                result = self._dispatch(method, params)
+                self._running_test = method in {"run_test", "run_doctest"}
+                try:
+                    result = self._dispatch(method, params)
+                finally:
+                    self._running_test = False
                 self._write(
                     {
                         "jsonrpc": "2.0",
@@ -435,7 +476,10 @@ def _configure_logging_from_env() -> None:
 def main() -> None:
     _configure_logging_from_env()
     _log.debug("Worker main: starting (pid=%d)", os.getpid())
-    Worker(sys.stdin, sys.stdout).run()
+    worker = Worker(sys.stdin, sys.stdout)
+    if sys.platform != "win32":
+        signal.signal(signal.SIGINT, worker.on_interrupt)
+    worker.run()
 
 
 if __name__ == "__main__":

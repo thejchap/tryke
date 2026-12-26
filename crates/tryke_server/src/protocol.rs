@@ -16,20 +16,24 @@ pub struct Request {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(from = "String")]
 pub enum RequestMethod {
+    Initialize,
     Ping,
     Discover,
     DidChange,
     Run,
+    Cancel,
     Unknown(String),
 }
 
 impl From<String> for RequestMethod {
     fn from(method: String) -> Self {
         match method.as_str() {
+            "initialize" => Self::Initialize,
             "ping" => Self::Ping,
             "discover" => Self::Discover,
             "did_change" => Self::DidChange,
             "run" => Self::Run,
+            "cancel" => Self::Cancel,
             _ => Self::Unknown(method),
         }
     }
@@ -67,6 +71,31 @@ pub struct RunParams {
     pub paths: Option<Vec<String>>,
     pub markers: Option<String>,
     pub run_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CancelParams {
+    pub run_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CancelResponse {
+    /// Whether the run was still queued or running. The `run` response says
+    /// how it actually ended.
+    pub accepted: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitializeResponse {
+    pub version: &'static str,
+    pub capabilities: Capabilities,
+}
+
+/// Optional features a client may use. Clients treat an absent field, or a
+/// server without `initialize`, as unsupported.
+#[derive(Debug, Serialize)]
+pub struct Capabilities {
+    pub cancel: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -159,12 +188,15 @@ pub struct TestCompleteParams {
 pub struct RunCompleteParams {
     pub run_id: String,
     pub summary: RunSummary,
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct RunResponse {
     pub run_id: String,
+    /// Counts only the tests that finished when `cancelled` is set.
     pub summary: RunSummary,
+    pub cancelled: bool,
 }
 
 pub const METHOD_NOT_FOUND: i32 = -32601;

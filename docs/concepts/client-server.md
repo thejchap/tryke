@@ -31,10 +31,34 @@ The server speaks JSON-RPC 2.0 over stdin/stdout with newline-delimited messages
 
 | Method | Description |
 |--------|-------------|
+| `initialize` | Returns the server `version` and its optional `capabilities` |
 | `ping` | Liveness check, returns `"pong"` |
 | `discover` | Re-scan for tests, returns the test list |
 | `did_change` | Client-initiated change signal; refreshes discovery before the next `run` |
 | `run` | Execute tests with optional filters, streams results |
+| `cancel` | Stop one queued or running run by `run_id` |
+
+### Capabilities
+
+`initialize` is optional and can be sent at any time. Use it to check for features that older servers lack:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "initialize"}
+{"jsonrpc": "2.0", "id": 1, "result": {"version": "0.0.31", "capabilities": {"cancel": true}}}
+```
+
+Servers up to 0.0.30 answer with error `-32601` (method not found). Treat that, or a missing capability, as unsupported.
+
+### Cancelling a run
+
+```json
+{"jsonrpc": "2.0", "id": 3, "method": "cancel", "params": {"run_id": "r1"}}
+{"jsonrpc": "2.0", "id": 3, "result": {"accepted": true}}
+```
+
+`accepted` is `false` when no queued or running run has that ID. The `run` request still gets its response, and its result says how the run ended: `cancelled` is `true` if it was stopped, and `summary` counts only the tests that finished. `run_complete` carries the same `cancelled` field.
+
+Cancelling interrupts the running tests with `KeyboardInterrupt` and runs their fixture teardown, for both `per="test"` and `per="scope"` fixtures. A worker that has not finished after 2 seconds is killed, and any teardown left is skipped. On Windows, workers are killed at once and teardown does not run. The `run` response arrives once the workers are gone. Other runs and the server itself are not affected. A `run` whose `run_id` is still in use is rejected.
 
 ### Streaming notifications
 

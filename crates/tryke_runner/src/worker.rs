@@ -11,6 +11,9 @@ use crate::protocol::RegisterHooksParams;
 use crate::schedule::WorkUnit;
 use crate::worker_process::WorkerProcess;
 
+/// How long an aborted unit may spend on fixture teardown.
+const ABORT_CLEANUP_LIMIT: Duration = Duration::from_secs(2);
+
 const WORKER_UNAVAILABLE: &str = "Worker unavailable (spawn or hook replay failed)";
 
 /// One logical worker slot, which may replace its Python subprocess after a
@@ -33,8 +36,17 @@ pub(crate) enum WorkerMsg {
     Unit {
         unit: WorkUnit,
         result_tx: mpsc::UnboundedSender<TestResult>,
+        /// Stops the run between tests, keeping fixture teardown.
         cancel: CancellationToken,
+        /// Stops the run mid-test, then discards the interpreter.
+        abort: CancellationToken,
     },
+}
+
+enum UnitExit {
+    Finished,
+    Aborted,
+    Shutdown,
 }
 
 pub(crate) enum WorkerCtrl {
@@ -364,29 +376,50 @@ impl Worker {
                             unit,
                             result_tx,
                             cancel,
+                            abort,
                         }) => {
                             if cancel.is_cancelled() {
                                 continue;
                             }
 
-                            let interrupted_by_shutdown = {
+                            // Held until an aborted interpreter is gone, so the
+                            // run's result stream cannot end before that.
+                            let _run_open = result_tx.clone();
+
+                            let exit = {
                                 let unit_future = self.handle_unit(unit, result_tx, &cancel);
 
                                 tokio::pin!(unit_future);
 
                                 tokio::select! {
                                     biased;
-                                    () = shutdown.cancelled() => true,
-                                    () = &mut unit_future => false,
+                                    () = shutdown.cancelled() => UnitExit::Shutdown,
+                                    () = abort.cancelled() => UnitExit::Aborted,
+                                    () = &mut unit_future => UnitExit::Finished,
                                 }
                             };
 
-                            if interrupted_by_shutdown {
-                                // The interrupted unit left an RPC half-written
-                                // on the interpreter's stdin, so the process is
-                                // no longer usable.
-                                self.reset_process().await;
-                                break 'worker;
+                            // An interrupted unit left an RPC half-written on
+                            // the interpreter's stdin, so the process is no
+                            // longer usable.
+                            match exit {
+                                UnitExit::Finished => {}
+                                UnitExit::Aborted => {
+                                    if let Some(process) = self.process.take() {
+                                        process
+                                            .interrupt(async {
+                                                tokio::select! {
+                                                    () = shutdown.cancelled() => {}
+                                                    () = tokio::time::sleep(ABORT_CLEANUP_LIMIT) => {}
+                                                }
+                                            })
+                                            .await;
+                                    }
+                                }
+                                UnitExit::Shutdown => {
+                                    self.reset_process().await;
+                                    break 'worker;
+                                }
                             }
                         }
                         Err(_) => break,

@@ -49,6 +49,11 @@ pub struct Discoverer {
     /// stat of each enumerated file. Used to decide which entries to
     /// persist back into `cache` after parsing.
     cache_keys_hit: HashMap<PathBuf, FileKey>,
+
+    /// Files that `apply_changes` found through a reported folder, with the
+    /// `FileKey` from before they were read. The file's own event may arrive
+    /// later and must not count as another change.
+    found_in_folders: HashMap<PathBuf, FileKey>,
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +125,7 @@ impl Discoverer {
             results: HashMap::new(),
             cache,
             cache_keys_hit: HashMap::new(),
+            found_in_folders: HashMap::new(),
         }
     }
 
@@ -524,10 +530,12 @@ impl Discoverer {
     pub fn apply_changes(&mut self, paths: &[PathBuf]) -> ChangeImpact {
         let ignore = super::build_change_set_ignore(&self.root, &self.excludes);
         let mut paths: BTreeSet<PathBuf> = self.filter_in_root(paths).into_iter().collect();
+        paths.retain(|path| !self.was_found_in_folder(path));
         let gone = self.files_gone_from_folders(&paths);
         let changed = self.files_changed_in_folders(&paths);
         paths.extend(gone);
-        paths.extend(changed);
+        paths.extend(changed.iter().map(|(path, _)| path.clone()));
+        self.found_in_folders.extend(changed);
         let paths = paths
             .into_iter()
             .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
@@ -571,15 +579,25 @@ impl Discoverer {
 
     /// Skips files that match the last scan: Windows reports a folder whenever
     /// a file in it changes, and that must not rerun tests for its neighbors.
-    fn files_changed_in_folders(&self, paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    fn files_changed_in_folders(&self, paths: &BTreeSet<PathBuf>) -> Vec<(PathBuf, FileKey)> {
         let folders = paths.iter().filter(|path| path.is_dir()).cloned().collect();
         super::files_in_folders(&self.root, folders, |_| false)
             .into_iter()
             .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
-            .filter(|path| {
-                FileKey::from_path(path).is_ok_and(|key| self.cache.get(path, &key).is_none())
+            .filter_map(|path| {
+                let key = FileKey::from_path(&path).ok()?;
+                self.cache.get(&path, &key).is_none().then_some((path, key))
             })
             .collect()
+    }
+
+    /// Returns whether `path` is unchanged since it was found through a folder.
+    /// The cache forgets deleted files, so one that returns counts as changed.
+    fn was_found_in_folder(&self, path: &Path) -> bool {
+        self.found_in_folders.get(path).is_some_and(|found| {
+            self.cache.get(path, found).is_some()
+                && FileKey::from_path(path).is_ok_and(|key| key == *found)
+        })
     }
 
     pub fn rediscover_changed(&mut self, changed: &[PathBuf]) -> Vec<TestItem> {
@@ -1163,6 +1181,32 @@ mod tests {
 
         assert_eq!(affected(), ["new", "edited"]);
         assert!(affected().is_empty());
+    }
+
+    #[test]
+    fn apply_changes_ignores_a_late_event_for_a_file_found_in_a_folder() {
+        let dir = make_project(&[("pkg/test_a.py", "@test\ndef a(): pass\n")]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+        let folder = dir.root().join("pkg");
+        let file = folder.join("test_a.py");
+        let mut affected = |path: &Path| discoverer.apply_changes(&[path.into()]).affected_tests;
+
+        fs::write(&file, "@test\ndef edited(): pass\n").expect("edit");
+        assert_eq!(affected(&folder).len(), 1);
+        assert!(affected(&file).is_empty(), "late event");
+
+        fs::write(&file, "@test\ndef edited_again(): pass\n").expect("edit again");
+        assert_eq!(affected(&file).len(), 1, "new edit");
+
+        // Moving a file keeps its modification time.
+        fs::write(&file, "@test\ndef moved(): pass\n").expect("edit");
+        assert_eq!(affected(&folder).len(), 1);
+        let away = dir.root().join("away.txt");
+        fs::rename(&file, &away).expect("move away");
+        assert!(affected(&file).is_empty());
+        fs::rename(&away, &file).expect("move back");
+        assert_eq!(affected(&file).len(), 1, "moved back");
     }
 
     #[test]

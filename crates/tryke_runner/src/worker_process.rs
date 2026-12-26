@@ -291,6 +291,41 @@ impl WorkerProcess {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// Interrupt the running test and let the worker tear down its fixtures,
+    /// killing it if it is still alive once `deadline` resolves.
+    ///
+    /// Windows cannot interrupt a single process, so there the worker is
+    /// killed at once.
+    pub async fn interrupt(self, deadline: impl Future<Output = ()>) {
+        let Self {
+            mut child,
+            stdin,
+            mut stdout,
+            stderr_drainer: _stderr_drainer,
+            ..
+        } = self;
+
+        if send_interrupt(&child) {
+            // The worker exits at EOF even if the test swallows the interrupt.
+            drop(stdin);
+
+            // Keep stdout open and empty, so that a write during teardown
+            // neither fails nor blocks.
+            let drain = async {
+                let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+                std::future::pending::<()>().await;
+            };
+
+            tokio::select! {
+                _ = child.wait() => {}
+                () = deadline => debug!("Worker: cleanup ran out of time"),
+                () = drain => {}
+            }
+        }
+
+        let _ = child.kill().await;
+    }
+
     pub async fn shutdown(&mut self) {
         let _ = self.child.kill().await;
         // Killing the child closes stderr; the drainer will see EOF and
@@ -300,6 +335,23 @@ impl WorkerProcess {
         // Arc past the worker's lifetime.
         drop(self.stderr_drainer.take());
     }
+}
+
+/// Send SIGINT to `child`, returning whether it was delivered.
+#[cfg(unix)]
+fn send_interrupt(child: &Child) -> bool {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+
+    child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .is_some_and(|pid| kill(Pid::from_raw(pid), Signal::SIGINT).is_ok())
+}
+
+#[cfg(not(unix))]
+fn send_interrupt(_child: &Child) -> bool {
+    false
 }
 
 /// Spawn a tokio task that continuously reads `stderr` into `buf` until

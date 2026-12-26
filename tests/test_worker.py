@@ -4,11 +4,13 @@ import asyncio
 import inspect
 import io
 import json
+import signal
 import sys
 import tempfile
 import traceback
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from tryke import describe, expect, test
@@ -127,6 +129,27 @@ with describe("json-rpc envelope"):
         expect(resp["error"]["message"], "error explains type requirement").to_contain(
             "must be a string",
         )
+
+
+with describe("interrupts"):
+
+    @test(name="an interrupt while a request is read keeps its test from starting")
+    def test_interrupt_before_dispatch() -> None:
+        ran: list[bool] = []
+        mod = types.ModuleType("_tw")
+        mod.__dict__["test_fn"] = lambda: ran.append(True)
+
+        request = _rpc("run_test", module="_tw", function="test_fn")
+        worker = Worker(io.StringIO("{}\n"), io.StringIO())
+        worker._modules["_tw"] = mod  # noqa: SLF001
+
+        def interrupt_then_load(_line: str) -> dict:
+            worker.on_interrupt(signal.SIGINT, None)
+            return request
+
+        with unittest.mock.patch("tryke.worker.json.loads", interrupt_then_load):
+            worker.run()
+        expect(ran).to_equal([])
 
 
 with describe("run_test outcomes"):

@@ -40,9 +40,9 @@ pub fn supports_progress() -> bool {
 
     match env::var("TERM_PROGRAM").ok().as_deref() {
         Some("ghostty" | "WezTerm") => true,
-        Some("iTerm.app") => env::var("TERM_FEATURES")
-            .ok()
-            .is_some_and(|f| f.split(',').any(|tok| tok.trim() == "P")),
+        Some("iTerm.app") => {
+            env::var("TERM_FEATURES").is_ok_and(|f| f.split(',').any(|tok| tok.trim() == "P"))
+        }
         _ => false,
     }
 }

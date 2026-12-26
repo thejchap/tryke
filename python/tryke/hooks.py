@@ -441,8 +441,10 @@ class DependencyResolver:
 
     def clear_all(self) -> None:
         """Reset all state."""
-        self.teardown_test_generators()
-        self.teardown_scope_generators()
+        try:
+            self.teardown_test_generators()
+        finally:
+            self.teardown_scope_generators()
         self._cache.clear()
         self._scope_fixtures.clear()
         self._resolving.clear()

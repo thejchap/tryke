@@ -6,7 +6,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tryke_discovery::Discoverer;
 use tryke_runner::WorkerPool;
-use tryke_watcher::FileWatcher;
+use tryke_watcher::{FileChangeBatch, FileWatcher};
 
 use crate::handler::{
     ConnectionHandler, RunDispatcher, discover_change, notify_change, with_discoverer,
@@ -213,7 +213,14 @@ async fn watch_files(
         // Discovery for a large batch can take a while; shutdown must not
         // wait for it.
         let affected = cancellation
-            .run_until_cancelled(discover_change(&discoverer, &batch.paths))
+            .run_until_cancelled(async {
+                match batch {
+                    FileChangeBatch::Paths(paths) => discover_change(&discoverer, &paths).await,
+                    FileChangeBatch::Rescan => with_discoverer(&discoverer, Discoverer::rediscover)
+                        .await
+                        .map(Some),
+                }
+            })
             .await;
         let tests = match affected {
             None => break,

@@ -18,12 +18,15 @@ use tryke_discovery::build_change_set_ignore;
 const DEBOUNCE_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct FileChangeBatch {
-    pub paths: Vec<PathBuf>,
+pub enum FileChangeBatch {
+    Paths(Vec<PathBuf>),
+    /// The OS dropped events, so any file may have changed.
+    Rescan,
 }
 
 enum WatchEvent {
     Paths(Vec<PathBuf>),
+    Rescan,
     Error(String),
 }
 
@@ -46,21 +49,26 @@ impl ChangeQueue {
 
     async fn next_batch(&mut self) -> anyhow::Result<Option<FileChangeBatch>> {
         loop {
-            let Some(first) = self.rx.recv().await else {
+            let mut next = self.rx.recv().await;
+            if next.is_none() {
                 return Ok(None);
-            };
-            let mut paths = match first {
-                WatchEvent::Paths(paths) => paths,
-                WatchEvent::Error(error) => anyhow::bail!("filesystem watcher failed: {error}"),
-            };
-
-            while let Ok(event) = self.rx.try_recv() {
+            }
+            let mut paths = Vec::new();
+            let mut rescan = false;
+            while let Some(event) = next {
                 match event {
                     WatchEvent::Paths(more) => paths.extend(more),
+                    WatchEvent::Rescan => rescan = true,
                     WatchEvent::Error(error) => {
                         anyhow::bail!("filesystem watcher failed: {error}");
                     }
                 }
+                next = self.rx.try_recv().ok();
+            }
+            if rescan {
+                // Files may have changed since their signatures were recorded.
+                self.change_filter = ChangeFilter::default();
+                return Ok(Some(FileChangeBatch::Rescan));
             }
 
             paths.sort();
@@ -70,12 +78,17 @@ impl ChangeQueue {
                 debug!("File watcher: change batch had no meaningful changes");
                 continue;
             }
-            return Ok(Some(FileChangeBatch { paths }));
+            return Ok(Some(FileChangeBatch::Paths(paths)));
         }
     }
 
-    fn discard_pending(&mut self) {
-        while self.rx.try_recv().is_ok() {}
+    /// Returns whether a rescan was among the discarded events.
+    fn discard_pending(&mut self) -> bool {
+        let mut rescan = false;
+        while let Ok(event) = self.rx.try_recv() {
+            rescan |= matches!(event, WatchEvent::Rescan);
+        }
+        rescan
     }
 }
 
@@ -109,7 +122,8 @@ fn files_in_folder(
 /// This type owns the underlying OS watcher and normalizes its raw events into
 /// coalesced, deduplicated batches suitable for async consumers.
 pub struct FileWatcher {
-    _debouncer: Debouncer<RecommendedWatcher>,
+    debouncer: Debouncer<RecommendedWatcher>,
+    root: PathBuf,
     changes: ChangeQueue,
 }
 
@@ -133,7 +147,7 @@ impl FileWatcher {
         let config = DebouncerConfig::default()
             .with_timeout(DEBOUNCE_DELAY)
             .with_notify_config(Config::default().with_event_kinds(EventKindMask::CORE));
-        let mut debouncer = new_debouncer_opt(config, move |result: DebounceEventResult| {
+        let debouncer = new_debouncer_opt(config, move |result: DebounceEventResult| {
             let event = match result {
                 Ok(DebouncedEventBatch::Events(events)) => {
                     let mut paths = Vec::new();
@@ -148,23 +162,38 @@ impl FileWatcher {
                     }
                     WatchEvent::Paths(relevant_paths(paths, &is_ignored))
                 }
-                // A rescan notice names no paths, so there is nothing to forward.
                 Ok(batch) => {
                     debug!("File watcher: some changes may have been missed: {batch:?}");
-                    return;
+                    WatchEvent::Rescan
                 }
                 Err(error) => WatchEvent::Error(format!("{error:?}")),
             };
             let _ = tx.send(event);
         })?;
-        debouncer
-            .watcher()
-            .watch(root, notify::RecursiveMode::Recursive)?;
-
-        Ok(Self {
-            _debouncer: debouncer,
+        let mut watcher = Self {
+            debouncer,
+            root: root.to_path_buf(),
             changes,
-        })
+        };
+        watcher.subscribe()?;
+        Ok(watcher)
+    }
+
+    fn subscribe(&mut self) -> anyhow::Result<()> {
+        self.debouncer
+            .watcher()
+            .watch(&self.root, notify::RecursiveMode::Recursive)?;
+        Ok(())
+    }
+
+    /// Linux watches each folder separately, so a folder whose creation event
+    /// was dropped stays unwatched until the root is subscribed again. Other
+    /// platforms watch the whole tree.
+    fn subscribe_to_missed_folders(&mut self) -> anyhow::Result<()> {
+        if cfg!(target_os = "linux") {
+            self.subscribe()?;
+        }
+        Ok(())
     }
 
     /// Returns the next non-empty batch of meaningful file changes.
@@ -176,12 +205,22 @@ impl FileWatcher {
     /// # Errors
     /// Returns an error reported by the underlying filesystem watcher.
     pub async fn next_batch(&mut self) -> anyhow::Result<Option<FileChangeBatch>> {
-        self.changes.next_batch().await
+        let batch = self.changes.next_batch().await?;
+        if batch == Some(FileChangeBatch::Rescan) {
+            self.subscribe_to_missed_folders()?;
+        }
+        Ok(batch)
     }
 
     /// Discards batches that are already queued.
-    pub fn discard_pending(&mut self) {
-        self.changes.discard_pending();
+    ///
+    /// # Errors
+    /// Returns an error if missed folders cannot be subscribed to.
+    pub fn discard_pending(&mut self) -> anyhow::Result<()> {
+        if self.changes.discard_pending() {
+            self.subscribe_to_missed_folders()?;
+        }
+        Ok(())
     }
 }
 
@@ -334,7 +373,7 @@ mod tests {
             .expect("queue error")
             .expect("queue closed");
 
-        assert_eq!(batch.paths, [edited]);
+        assert_eq!(batch, FileChangeBatch::Paths(vec![edited]));
     }
 
     #[tokio::test]
@@ -352,7 +391,7 @@ mod tests {
             .await
             .expect("queue error")
             .expect("queue closed");
-        assert_eq!(batch.paths, vec![path.clone()]);
+        assert_eq!(batch, FileChangeBatch::Paths(vec![path.clone()]));
 
         fs::write(&path, "x = 222").expect("update");
         events
@@ -366,6 +405,36 @@ mod tests {
             .await
             .expect("queue error")
             .expect("queue closed");
-        assert_eq!(batch.paths, vec![path]);
+        assert_eq!(batch, FileChangeBatch::Paths(vec![path]));
+    }
+
+    #[tokio::test]
+    async fn change_queue_reports_one_rescan_and_forgets_signatures() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("test_example.py");
+        fs::write(&path, "x = 1").expect("write");
+        let (events, mut changes) = ChangeQueue::channel();
+        let paths = || WatchEvent::Paths(vec![path.clone()]);
+
+        let mut batches = Vec::new();
+        for queued in [
+            vec![paths()],
+            vec![paths(), WatchEvent::Rescan, paths(), WatchEvent::Rescan],
+            vec![paths()],
+        ] {
+            for event in queued {
+                assert!(events.send(event).is_ok());
+            }
+            batches.push(changes.next_batch().await.expect("queue error"));
+        }
+
+        assert_eq!(
+            batches,
+            [
+                Some(FileChangeBatch::Paths(vec![path.clone()])),
+                Some(FileChangeBatch::Rescan),
+                Some(FileChangeBatch::Paths(vec![path.clone()])),
+            ]
+        );
     }
 }

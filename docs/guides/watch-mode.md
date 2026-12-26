@@ -132,3 +132,5 @@ broadened.
 File system events are debounced with a 50ms quiet window — just long enough to coalesce the burst of inotify events the kernel emits for a single write syscall.
 
 On top of the debouncer, watch mode tracks each file's `(mtime, size)` signature and skips events that don't actually move it. Editor tail activity (atomic-rename metadata writes, swap-file cleanup, format-on-save that produces identical output, LSP re-saves) often produces a second batch of events outside the debounce window; without the signature check, that second batch would trigger a redundant test cycle for a single user save. With it, only batches that represent a real content change reach discovery — so we can keep the debounce tight without paying for it in spurious runs.
+
+A very large burst of changes, such as switching branches in a big repository, can make the operating system drop file events. Tryke cannot tell which files it missed, so it rediscovers the project and runs all tests, as if you had pressed `enter`.

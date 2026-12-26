@@ -10,7 +10,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tryke_testing::TestProject;
+use proptest::{
+    collection::vec,
+    prelude::*,
+    test_runner::{FileFailurePersistence, RngSeed},
+};
+use tryke_testing::{
+    TestProject,
+    edits::{Edit, ProjectModel, edit, initial_files},
+};
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -176,4 +184,45 @@ fn moving_a_folder_away_reruns_tests_that_import_from_it() -> io::Result<()> {
         Some(BTreeSet::from(["test_a.py::uses_core".to_owned()]))
     );
     Ok(())
+}
+
+proptest! {
+    // Environment variables such as `PROPTEST_CASES` override these values.
+    #![proptest_config(ProptestConfig {
+        cases: 20,
+        rng_seed: RngSeed::Fixed(0),
+        // Every shrink attempt starts a new watch process.
+        max_shrink_iters: 40,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    #[ignore = "slow: starts a watch process per case; see CONTRIBUTING.md"]
+    fn watch_reruns_affected_tests_after_random_edits(
+        initial in initial_files(),
+        edits in vec(edit(), 1..=8),
+    ) {
+        let project = TestProject::new()?;
+        let mut model = ProjectModel::default();
+        model.apply(&project, &initial)?;
+        let session = WatchSession::spawn(&project)?;
+
+        for (index, edit) in edits.iter().enumerate() {
+            // Deleting a file that does not exist produces no file event.
+            if matches!(edit, Edit::Delete(path) if !model.contains(path)) {
+                continue;
+            }
+            let expected = model.apply(&project, std::slice::from_ref(edit))?;
+            prop_assert_eq!(
+                session.run_after_edit()?,
+                Some(expected),
+                "wrong tests ran after edit {}: {:?}",
+                index,
+                edit
+            );
+        }
+    }
 }

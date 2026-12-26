@@ -533,17 +533,19 @@ async fn stream_results(
     cancel: &CancellationToken,
     summary: &mut RunSummary,
 ) -> anyhow::Result<bool> {
+    let mut cancelled = false;
     loop {
         let result = tokio::select! {
             biased;
-            () = cancel.cancelled() => {
-                stream.abort().await;
-                return Ok(true);
+            () = cancel.cancelled(), if !cancelled => {
+                stream.abort();
+                cancelled = true;
+                continue;
             }
             result = stream.next() => result,
         };
         let Some(result) = result else {
-            return Ok(false);
+            return Ok(cancelled);
         };
         history.record(&result);
         match &result.outcome {
@@ -2121,6 +2123,56 @@ mod tests {
             false,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_reports_tests_that_already_finished() -> anyhow::Result<()> {
+        let dir = make_root();
+        dir.write(
+            "test_order.py",
+            "import pathlib\nimport time\n\nfrom tryke import test\n\n\n\
+             @test\ndef finishes(): ...\n\n\n\
+             @test\ndef hangs():\n    \
+             pathlib.Path(__file__).with_name(\"started\").touch()\n    time.sleep(30)\n",
+        )?;
+        let root = dir.root();
+        let mut discoverer = scheduling_discoverer(root);
+        discoverer.rediscover();
+        let pool = scheduling_pool(root).await;
+        let units = plan_work_units(
+            discoverer.tests(),
+            &discoverer.hooks(),
+            DistMode::File,
+            ScheduleOptions::default(),
+        )
+        .units;
+        let mut stream = pool.submit(units)?;
+        // One worker runs the file in order, so the first result is waiting.
+        time::timeout(Duration::from_secs(10), async {
+            while !root.join("started").exists() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(8);
+        let mut summary = RunSummary::default();
+        let cancelled = stream_results(
+            &mut stream,
+            "r",
+            &outbound_tx,
+            &mut SchedulingHistory::default(),
+            &cancel,
+            &mut summary,
+        )
+        .await?;
+
+        assert!(cancelled);
+        assert_eq!((summary.passed, summary.errors), (1, 0));
+        assert!(outbound_rx.try_recv().is_ok(), "missing test_complete");
+        pool.shutdown().await
     }
 
     fn find_test(tests: &[TestItem], name: &str) -> anyhow::Result<TestItem> {

@@ -58,7 +58,7 @@ Servers up to 0.0.30 answer with error `-32601` (method not found). Treat that, 
 
 `accepted` is `false` when no queued or running run has that ID. The `run` request still gets its response, and its result says how the run ended: `cancelled` is `true` if it was stopped, and `summary` counts only the tests that finished. `run_complete` carries the same `cancelled` field.
 
-Cancelling interrupts the running tests with `KeyboardInterrupt` and runs their fixture teardown, for both `per="test"` and `per="scope"` fixtures. A worker that has not finished after 2 seconds is killed, and any teardown left is skipped. On Windows, workers are killed at once and teardown does not run. The `run` response arrives once the workers are gone. Other runs and the server itself are not affected. A `run` whose `run_id` is still in use is rejected.
+Cancelling interrupts the running tests with `KeyboardInterrupt` and runs their fixture teardown, for both `per="test"` and `per="scope"` fixtures. A worker that has not finished after 2 seconds is killed, and any teardown left is skipped. On Windows, workers are killed at once and teardown does not run. The `run` response arrives once those workers are gone. Other runs and the server itself are not affected. A `run` whose `run_id` is still in use is rejected.
 
 ### Streaming notifications
 

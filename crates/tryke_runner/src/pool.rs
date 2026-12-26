@@ -104,11 +104,12 @@ impl WorkerRun {
     ///
     /// Unlike [`Self::stop`], this does not wait for running tests. Fixture
     /// teardown gets two seconds, after which the interpreter is killed; on
-    /// Windows it is killed at once. The interpreters are gone when this
-    /// returns, and each affected worker spawns a new one for its next unit.
-    pub async fn abort(&mut self) {
+    /// Windows it is killed at once. The stream still yields the results of
+    /// tests that had finished, and ends once the interpreters are gone. Each
+    /// affected worker spawns a new one for its next unit.
+    pub fn abort(&self) {
+        self.cancel.cancel();
         self.abort.cancel();
-        self.stop().await;
     }
 }
 

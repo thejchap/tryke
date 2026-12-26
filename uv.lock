@@ -745,7 +745,7 @@ dev = [
     { name = "mkdocstrings-python", specifier = ">=1.16.12" },
     { name = "prek", specifier = ">=0.5.5" },
     { name = "pygments", specifier = "<2.22" },
-    { name = "ruff", specifier = ">=0.15.4,<0.17.0" },
+    { name = "ruff", specifier = ">=0.15.4,<0.18.0" },
     { name = "tryke", editable = "." },
     { name = "ty", specifier = "~=0.0.29" },
     { name = "zensical", specifier = ">=0.0.26" },

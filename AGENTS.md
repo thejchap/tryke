@@ -29,6 +29,18 @@ we use [`cargo-nextest`](https://nexte.st) — install once with
 uv run cargo nextest run --workspace --all-features
 ```
 
+## Running the editor plugins' tests
+
+After changing the server, its protocol, CLI flags, or the JSON output, check
+that both editor plugins still work with your build:
+
+```bash
+scripts/verify-editors.sh
+```
+
+It runs the end-to-end tests of `neotest-tryke` and `tryke-vscode` in real
+editors. Pass the directory that holds both checkouts if it isn't `../repos`.
+
 ## dev guidelines
 
 - all changes must be tested. if you're not testing your changes, you're not done.

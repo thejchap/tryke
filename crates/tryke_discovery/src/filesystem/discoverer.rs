@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -518,10 +518,14 @@ impl Discoverer {
     }
 
     /// Applies eligible project-local Python changes and returns their impact.
+    ///
+    /// A folder also stands for the known files that are gone from it, because
+    /// moving or replacing a folder reports only the folder.
     pub fn apply_changes(&mut self, paths: &[PathBuf]) -> ChangeImpact {
         let ignore = super::build_change_set_ignore(&self.root, &self.excludes);
-        let paths = self
-            .filter_in_root(paths)
+        let mut paths: BTreeSet<PathBuf> = self.filter_in_root(paths).into_iter().collect();
+        paths.extend(self.files_gone_from_folders(&paths));
+        let paths = paths
             .into_iter()
             .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
             .filter(|path| !ignore.matched_path_or_any_parents(path, false).is_ignore())
@@ -530,14 +534,36 @@ impl Discoverer {
             return ChangeImpact::default();
         }
 
-        let affected_modules = self.affected_modules(&paths);
+        // A deleted or shadowed file loses its importers during the update, so
+        // collect them from the old graph as well as the new one.
+        let mut affected_files = self.affected_files(&paths);
         self.rediscover_changed(&paths);
-        let affected_tests = self.tests_for_changed(&paths);
+        affected_files.extend(self.affected_files(&paths));
+        let affected_modules = self.modules_in(&affected_files);
+        let affected_tests = self.tests_in(&affected_files);
         ChangeImpact {
             paths,
             affected_modules,
             affected_tests,
         }
+    }
+
+    /// Checks each known file once, so that deleting many files together stays
+    /// fast.
+    fn files_gone_from_folders(&self, paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        let folders: HashSet<&Path> = paths
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| !path.is_file())
+            .collect();
+        if folders.is_empty() {
+            return Vec::new();
+        }
+        self.project_files
+            .iter()
+            .filter(|file| file.ancestors().any(|path| folders.contains(path)) && !file.exists())
+            .cloned()
+            .collect()
     }
 
     pub fn rediscover_changed(&mut self, changed: &[PathBuf]) -> Vec<TestItem> {
@@ -547,12 +573,13 @@ impl Discoverer {
             changed.len()
         );
         let mut touched: Vec<PathBuf> = Vec::new();
+        let mut project_files_changed = false;
         for path in &changed {
             if path.extension().is_some_and(|ext| ext == "py") {
                 if path.exists() {
                     let text = std::fs::read_to_string(path).unwrap_or_default();
                     self.upsert_source(path, text);
-                    self.project_files.insert(path.clone());
+                    project_files_changed |= self.project_files.insert(path.clone());
                     touched.push(path.clone());
                 } else {
                     trace!(
@@ -561,7 +588,7 @@ impl Discoverer {
                     );
                     self.import_graph.remove(path);
                     self.inputs.remove(path);
-                    self.project_files.remove(path);
+                    project_files_changed |= self.project_files.remove(path);
                     self.results.remove(path);
                     self.cache.remove(path);
                 }
@@ -570,11 +597,6 @@ impl Discoverer {
         for path in &touched {
             if let Some(file) = self.inputs.get(path).copied() {
                 let result = discover_file(&self.db, file);
-                let imports = crate::resolve_import_candidate_groups(
-                    &result.import_candidates,
-                    &self.project_files,
-                );
-                self.import_graph.update(path.clone(), imports);
                 if result.dynamic_imports {
                     self.import_graph.mark_always_dirty(path.clone());
                 } else {
@@ -586,6 +608,22 @@ impl Discoverer {
                     self.cache.insert(path.clone(), key, result.clone());
                 }
                 self.results.insert(path.clone(), result);
+            }
+        }
+        // Adding or removing a file can change what imports in unchanged files
+        // resolve to, so relink every file in that case.
+        let relink: Vec<&PathBuf> = if project_files_changed {
+            self.results.keys().collect()
+        } else {
+            touched.iter().collect()
+        };
+        for path in relink {
+            if let Some(result) = self.results.get(path) {
+                let imports = crate::resolve_import_candidate_groups(
+                    &result.import_candidates,
+                    &self.project_files,
+                );
+                self.import_graph.update(path.clone(), imports);
             }
         }
         if let Err(err) = self.cache.save() {
@@ -629,11 +667,7 @@ impl Discoverer {
     pub fn affected_modules(&self, changed: &[PathBuf]) -> Vec<String> {
         let changed = Self::canonicalize_paths(changed);
         let affected = self.import_graph.affected_files(&changed);
-        let mut modules: Vec<String> = affected
-            .iter()
-            .map(|p| crate::path_to_module(&self.root, p))
-            .collect();
-        modules.sort();
+        let modules = self.modules_in(&affected);
         debug!(
             "Affected_modules: {:?} → {:?}",
             changed
@@ -647,16 +681,7 @@ impl Discoverer {
 
     /// Returns only tests whose source file is transitively affected by the changed paths.
     pub fn tests_for_changed(&self, changed: &[PathBuf]) -> Vec<TestItem> {
-        let affected = self.affected_files(changed);
-        let tests: Vec<TestItem> = self
-            .tests()
-            .into_iter()
-            .filter(|t| {
-                t.file_path
-                    .as_ref()
-                    .is_some_and(|rel| affected.contains(&self.root.join(rel)))
-            })
-            .collect();
+        let tests = self.tests_in(&self.affected_files(changed));
         debug!(
             "Tests_for_changed: {:?} → {} tests",
             Self::canonicalize_paths(changed)
@@ -666,6 +691,26 @@ impl Discoverer {
             tests.len()
         );
         tests
+    }
+
+    fn modules_in(&self, files: &HashSet<PathBuf>) -> Vec<String> {
+        let mut modules: Vec<String> = files
+            .iter()
+            .map(|p| crate::path_to_module(&self.root, p))
+            .collect();
+        modules.sort();
+        modules
+    }
+
+    fn tests_in(&self, files: &HashSet<PathBuf>) -> Vec<TestItem> {
+        self.tests()
+            .into_iter()
+            .filter(|t| {
+                t.file_path
+                    .as_ref()
+                    .is_some_and(|rel| files.contains(&self.root.join(rel)))
+            })
+            .collect()
     }
 
     /// Returns all files that contain dynamic imports (`importlib.import_module()` or
@@ -1018,6 +1063,118 @@ mod tests {
             !names.contains(&"test_baz"),
             "test_baz should not be affected"
         );
+    }
+
+    #[test]
+    fn apply_changes_removes_the_files_of_a_folder_moved_away() {
+        let dir = make_project(&[
+            (
+                "test_a.py",
+                "import pkg.core\n@test\ndef uses_core(): pass\n",
+            ),
+            ("pkg/core.py", "VALUE = 1\n"),
+            ("pkg/test_in.py", "@test\ndef moved(): pass\n"),
+            ("pkg_other/test_b.py", "@test\ndef unrelated(): pass\n"),
+        ]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+        let names = |tests: &[TestItem]| -> Vec<String> {
+            tests.iter().map(|test| test.name.clone()).collect()
+        };
+
+        let outside = tempfile::tempdir().expect("tempdir");
+        fs::rename(dir.root().join("pkg"), outside.path().join("pkg")).expect("move folder");
+        let impact = discoverer.apply_changes(&[dir.root().join("pkg")]);
+
+        assert_eq!(names(&impact.affected_tests), ["uses_core"]);
+        assert_eq!(names(&discoverer.tests()), ["unrelated", "uses_core"]);
+    }
+
+    #[test]
+    fn apply_changes_removes_files_missing_from_a_replaced_folder() {
+        let dir = make_project(&[
+            (
+                "test_a.py",
+                "import pkg.core\n@test\ndef uses_core(): pass\n",
+            ),
+            ("pkg/core.py", "VALUE = 1\n"),
+            ("pkg/test_kept.py", "@test\ndef kept(): pass\n"),
+        ]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+
+        // Only the folder is reported when another one takes its place.
+        dir.remove_file("pkg/core.py").expect("remove core");
+        let impact = discoverer.apply_changes(&[dir.root().join("pkg")]);
+
+        let names: Vec<&str> = impact
+            .affected_tests
+            .iter()
+            .map(|test| test.name.as_str())
+            .collect();
+        assert_eq!(names, ["uses_core"]);
+        assert_eq!(discoverer.tests().len(), 2);
+    }
+
+    #[test]
+    fn apply_changes_relinks_an_import_when_the_file_it_used_is_deleted() {
+        let dir = make_project(&[
+            (
+                "test_a.py",
+                "import helper\n@test\ndef uses_helper(): pass\n",
+            ),
+            ("helper.py", "VALUE = 1\n"),
+            ("helper/__init__.py", "VALUE = 2\n"),
+        ]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+        dir.remove_file("helper.py").expect("remove module");
+        discoverer.apply_changes(&[dir.root().join("helper.py")]);
+
+        let package = dir
+            .write("helper/__init__.py", "VALUE = 33\n")
+            .expect("edit package");
+        let impact = discoverer.apply_changes(&[package]);
+
+        assert_eq!(impact.affected_tests.len(), 1);
+        assert_eq!(impact.affected_tests[0].name, "uses_helper");
+    }
+
+    #[test]
+    fn apply_changes_reruns_tests_when_missing_import_appears_or_disappears() {
+        let dir = make_project(&[
+            (
+                "test_a.py",
+                "import helper\n@test\ndef uses_helper(): pass\n",
+            ),
+            ("test_b.py", "@test\ndef unrelated(): pass\n"),
+        ]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+        let helper = dir.root().join("helper.py");
+        let mut assert_impact = |action: &str| {
+            let impact = discoverer.apply_changes(std::slice::from_ref(&helper));
+            let tests: Vec<&str> = impact
+                .affected_tests
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert_eq!(tests, ["uses_helper"], "after {action}");
+            assert_eq!(
+                impact.affected_modules,
+                ["helper", "test_a"],
+                "after {action}"
+            );
+        };
+
+        fs::write(&helper, "VALUE = 1\n").expect("create helper");
+        assert_impact("create");
+        fs::write(&helper, "VALUE = 22\n").expect("edit helper");
+        assert_impact("edit");
+        fs::remove_file(&helper).expect("delete helper");
+        assert_impact("delete");
+        fs::write(&helper, "VALUE = 1\n").expect("recreate helper");
+        assert_impact("recreate");
     }
 
     #[test]

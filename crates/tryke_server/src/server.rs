@@ -6,7 +6,8 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tryke_discovery::Discoverer;
 use tryke_runner::WorkerPool;
-use tryke_watcher::FileWatcher;
+use tryke_types::TestItem;
+use tryke_watcher::{FileChangeBatch, FileWatcher};
 
 use crate::handler::{
     ConnectionHandler, RunDispatcher, discover_change, notify_change, with_discoverer,
@@ -190,6 +191,19 @@ async fn shutdown_after_startup_error(
     }
 }
 
+/// Returns the tests a batch affected, which is all of them after a rescan.
+async fn discover_batch(
+    discoverer: &Arc<Mutex<Discoverer>>,
+    batch: FileChangeBatch,
+) -> anyhow::Result<Option<Vec<TestItem>>> {
+    match batch {
+        FileChangeBatch::Paths(paths) => discover_change(discoverer, &paths).await,
+        FileChangeBatch::Rescan => with_discoverer(discoverer, Discoverer::rediscover)
+            .await
+            .map(Some),
+    }
+}
+
 async fn watch_files(
     mut watcher: FileWatcher,
     discoverer: Arc<Mutex<Discoverer>>,
@@ -213,7 +227,7 @@ async fn watch_files(
         // Discovery for a large batch can take a while; shutdown must not
         // wait for it.
         let affected = cancellation
-            .run_until_cancelled(discover_change(&discoverer, &batch.paths))
+            .run_until_cancelled(discover_batch(&discoverer, batch))
             .await;
         let tests = match affected {
             None => break,
@@ -250,6 +264,27 @@ mod tests {
     use tryke_testing::TestProject;
 
     use super::*;
+
+    #[tokio::test]
+    async fn rescan_returns_every_current_test() -> anyhow::Result<()> {
+        let source = "from tryke import test\n\n@test\ndef t(): pass\n";
+        let project =
+            TestProject::with_files([("test_deleted.py", source), ("test_kept.py", source)])?;
+        let mut discoverer = Discoverer::new(&project.project());
+        discoverer.rediscover();
+        let discoverer = Arc::new(Mutex::new(discoverer));
+
+        project.remove_file("test_deleted.py")?;
+        project.write("test_new.py", source)?;
+        let tests = discover_batch(&discoverer, FileChangeBatch::Rescan).await?;
+
+        let ids: Option<Vec<String>> = tests.map(|tests| tests.iter().map(TestItem::id).collect());
+        assert_eq!(
+            ids,
+            Some(vec!["test_kept.py::t".into(), "test_new.py::t".into()])
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn watcher_stops_while_change_discovery_waits() {

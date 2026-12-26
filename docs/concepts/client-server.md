@@ -90,6 +90,8 @@ The server watches all `.py` files in the project (respecting `.gitignore`) with
 2. The import graph is incrementally updated
 3. A `discover_complete` notification is emitted
 
+If the operating system drops file events during a very large burst of changes, the server rediscovers the whole project and `discover_complete` lists every test.
+
 File changes only update discovery. Every `run` request starts fresh worker subprocesses regardless of whether source files changed, so repeated runs also re-execute import-time code in brand-new Python interpreters.
 
 ## Editor integration

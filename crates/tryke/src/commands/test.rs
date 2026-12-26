@@ -737,8 +737,9 @@ async fn run_watch_loop(
 
         let paths = match event {
             WatchLoopEvent::Command(WatchKeyAction::Quit) | WatchLoopEvent::WatcherClosed => break,
-            WatchLoopEvent::Command(WatchKeyAction::RunAll) => {
-                watcher.discard_pending();
+            WatchLoopEvent::Command(WatchKeyAction::RunAll)
+            | WatchLoopEvent::Files(FileChangeBatch::Rescan) => {
+                watcher.discard_pending()?;
                 reporter.arm_clear();
                 let disc_start = Instant::now();
                 let raw_tests;
@@ -759,7 +760,7 @@ async fn run_watch_loop(
                 continue;
             }
             WatchLoopEvent::Command(WatchKeyAction::Ignore) => continue,
-            WatchLoopEvent::Files(batch) => batch.paths,
+            WatchLoopEvent::Files(FileChangeBatch::Paths(paths)) => paths,
         };
 
         debug!(

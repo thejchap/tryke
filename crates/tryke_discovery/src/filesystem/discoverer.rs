@@ -519,12 +519,15 @@ impl Discoverer {
 
     /// Applies eligible project-local Python changes and returns their impact.
     ///
-    /// A folder also stands for the known files that are gone from it, because
-    /// moving or replacing a folder reports only the folder.
+    /// A folder also stands for the files that are gone from it, new in it or
+    /// changed, because moving or replacing a folder reports only the folder.
     pub fn apply_changes(&mut self, paths: &[PathBuf]) -> ChangeImpact {
         let ignore = super::build_change_set_ignore(&self.root, &self.excludes);
         let mut paths: BTreeSet<PathBuf> = self.filter_in_root(paths).into_iter().collect();
-        paths.extend(self.files_gone_from_folders(&paths));
+        let gone = self.files_gone_from_folders(&paths);
+        let changed = self.files_changed_in_folders(&paths);
+        paths.extend(gone);
+        paths.extend(changed);
         let paths = paths
             .into_iter()
             .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
@@ -563,6 +566,19 @@ impl Discoverer {
             .iter()
             .filter(|file| file.ancestors().any(|path| folders.contains(path)) && !file.exists())
             .cloned()
+            .collect()
+    }
+
+    /// Skips files that match the last scan: Windows reports a folder whenever
+    /// a file in it changes, and that must not rerun tests for its neighbors.
+    fn files_changed_in_folders(&self, paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+        let folders = paths.iter().filter(|path| path.is_dir()).cloned().collect();
+        super::files_in_folders(&self.root, folders, |_| false)
+            .into_iter()
+            .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
+            .filter(|path| {
+                FileKey::from_path(path).is_ok_and(|key| self.cache.get(path, &key).is_none())
+            })
             .collect()
     }
 
@@ -1114,6 +1130,39 @@ mod tests {
             .collect();
         assert_eq!(names, ["uses_core"]);
         assert_eq!(discoverer.tests().len(), 2);
+    }
+
+    #[test]
+    fn apply_changes_finds_new_and_changed_files_in_a_reported_folder() {
+        let dir = make_project(&[
+            ("pkg/test_same.py", "@test\ndef same(): pass\n"),
+            ("pkg/test_edited.py", "@test\ndef before(): pass\n"),
+        ]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+        let mut affected = || -> Vec<String> {
+            let impact = discoverer.apply_changes(&[dir.root().join("pkg")]);
+            impact
+                .affected_tests
+                .into_iter()
+                .map(|test| test.name)
+                .collect()
+        };
+        assert!(affected().is_empty());
+
+        for (path, source) in [
+            (
+                "pkg/test_edited.py",
+                "@test\ndef edited(): pass\n# longer\n",
+            ),
+            ("pkg/sub/test_new.py", "@test\ndef new(): pass\n"),
+            ("pkg/.hidden/test_hidden.py", "@test\ndef hidden(): pass\n"),
+        ] {
+            dir.write(path, source).expect("write");
+        }
+
+        assert_eq!(affected(), ["new", "edited"]);
+        assert!(affected().is_empty());
     }
 
     #[test]

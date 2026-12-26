@@ -177,3 +177,18 @@ fn moving_a_folder_away_reruns_tests_that_import_from_it() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn moving_a_folder_in_runs_the_tests_inside_it() -> io::Result<()> {
+    let source = "from tryke import test\n\n@test\ndef moved():\n    pass\n";
+    let project = TestProject::with_files([("test_a.py", source)])?;
+    let outside = TestProject::with_files([("pkg/test_in.py", source)])?;
+    let session = WatchSession::spawn(&project)?;
+
+    fs::rename(outside.root().join("pkg"), project.root().join("pkg"))?;
+    assert_eq!(
+        session.run_after_edit()?,
+        Some(BTreeSet::from(["pkg/test_in.py::moved".to_owned()]))
+    );
+    Ok(())
+}

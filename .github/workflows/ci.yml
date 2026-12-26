@@ -97,6 +97,35 @@ jobs:
       - run: uv run cargo nextest run --workspace --all-features
       - run: uv run cargo run -- test
 
+  # Not in the needs list of the ci job yet, so a failure shows on the pull
+  # request without blocking it while the editor tests prove themselves stable.
+  editors:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: thejchap/neotest-tryke
+          path: plugins/neotest-tryke
+      - uses: actions/checkout@v7
+        with:
+          repository: thejchap/tryke-vscode
+          path: plugins/tryke-vscode
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2.9.3
+      # The plugins' own setup scripts, which install the versions they pin.
+      - run: plugins/neotest-tryke/.agents/setup
+      - run: plugins/tryke-vscode/.agents/setup
+      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: scripts/verify-editors.sh plugins
+
   ci:
     if: always()
     needs: [fmt, clippy, cli-docs, ruff, ty, playground, test]

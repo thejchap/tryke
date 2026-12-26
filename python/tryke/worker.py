@@ -213,6 +213,9 @@ class Worker:
 
             try:
                 self._running_test = method in {"run_test", "run_doctest"}
+                # An interrupt since the check above was only recorded.
+                if self._interrupted:
+                    return
                 try:
                     result = self._dispatch(method, params)
                 finally:

@@ -1,4 +1,11 @@
-use std::{collections::HashSet, error::Error, fmt, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    error::Error,
+    fmt,
+    path::PathBuf,
+    sync::{Arc, PoisonError},
+    time::Instant,
+};
 
 use anyhow::Context as _;
 use bytes::Bytes;
@@ -12,19 +19,61 @@ use tokio::{
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tryke_discovery::SchedulingHistory;
-use tryke_runner::{DistMode, ScheduleOptions, WorkerPool, plan_work_units};
+use tryke_runner::{DistMode, ScheduleOptions, WorkerPool, WorkerRun, plan_work_units};
 use tryke_types::filter::TestFilter;
 use tryke_types::{RunSummary, TestItem, TestOutcome};
 
 use crate::protocol::{
-    DidChangeParams, DiscoverCompleteParams, ErrorResponse, INVALID_PARAMS, METHOD_NOT_FOUND,
-    Notification, NotificationMethod, Request, RequestMethod, Response, RunCompleteParams,
-    RunParams, RunResponse, RunStartParams, TestCompleteParams,
+    CancelParams, CancelResponse, Capabilities, DidChangeParams, DiscoverCompleteParams,
+    ErrorResponse, INVALID_PARAMS, InitializeResponse, METHOD_NOT_FOUND, Notification,
+    NotificationMethod, Request, RequestMethod, Response, RunCompleteParams, RunParams,
+    RunResponse, RunStartParams, TestCompleteParams,
 };
 
 pub(crate) struct RunRequest {
     id: Value,
     params: RunParams,
+    active: ActiveRun,
+}
+
+/// Cancellation tokens of the queued and running runs, by run ID.
+#[derive(Clone, Default)]
+pub(crate) struct ActiveRuns(Arc<std::sync::Mutex<HashMap<String, CancellationToken>>>);
+
+impl ActiveRuns {
+    /// Registers a run, or returns `None` if its ID is already in use.
+    fn register(&self, run_id: &str) -> Option<ActiveRun> {
+        let mut runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Entry::Vacant(entry) = runs.entry(run_id.to_owned()) else {
+            return None;
+        };
+        let cancel = entry.insert(CancellationToken::new()).clone();
+        Some(ActiveRun {
+            run_id: run_id.to_owned(),
+            cancel,
+            runs: self.clone(),
+        })
+    }
+
+    /// Requests cancellation and returns whether the run was active.
+    fn cancel(&self, run_id: &str) -> bool {
+        let runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        runs.get(run_id).map(CancellationToken::cancel).is_some()
+    }
+}
+
+/// Keeps a run cancellable by ID until it is dropped.
+struct ActiveRun {
+    run_id: String,
+    cancel: CancellationToken,
+    runs: ActiveRuns,
+}
+
+impl Drop for ActiveRun {
+    fn drop(&mut self) {
+        let mut runs = self.runs.0.lock().unwrap_or_else(PoisonError::into_inner);
+        runs.remove(&self.run_id);
+    }
 }
 
 /// Owns the worker pool and executes queued runs in arrival order.
@@ -81,6 +130,7 @@ impl RunDispatcher {
                     &self.outbound_tx,
                     &self.worker_pool,
                     &mut self.history,
+                    &request.active.cancel,
                 );
                 tokio::pin!(execution);
 
@@ -91,16 +141,18 @@ impl RunDispatcher {
                 }
             };
             save_scheduling_history(&mut self.history);
+            // The client may reuse the run ID once it has the response.
+            drop(request.active);
 
-            let (run_id, summary) = match result {
-                Ok(result) => result,
+            let run = match result {
+                Ok(run) => run,
                 Err(error) => {
                     dispatch_result = Err(error);
                     break;
                 }
             };
 
-            let response = Response::new(request.id, RunResponse { run_id, summary })
+            let response = Response::new(request.id, run)
                 .into_json_line()
                 .context("Failed to serialize run response");
 
@@ -241,6 +293,7 @@ where
 
         let mut reader = BufReader::new(reader);
         let mut line = String::new();
+        let active_runs = ActiveRuns::default();
 
         let input_closed = loop {
             line.clear();
@@ -266,7 +319,7 @@ where
                 }
             }
 
-            let request = handle_request(&line, &discoverer, &outbound_tx, &run_tx);
+            let request = handle_request(&line, &discoverer, &outbound_tx, &run_tx, &active_runs);
             tokio::pin!(request);
 
             let request_result = tokio::select! {
@@ -470,26 +523,80 @@ fn select_tests(run_params: &RunParams, all_tests: Vec<TestItem>) -> Vec<TestIte
     tests
 }
 
+/// Forwards results to the client and counts them in `summary`. Returns whether
+/// the run was cancelled before every test finished.
+async fn stream_results(
+    stream: &mut WorkerRun,
+    run_id: &str,
+    outbound_tx: &mpsc::Sender<Bytes>,
+    history: &mut SchedulingHistory,
+    cancel: &CancellationToken,
+    summary: &mut RunSummary,
+) -> anyhow::Result<bool> {
+    let mut cancelled = false;
+    loop {
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled(), if !cancelled => {
+                stream.abort();
+                cancelled = true;
+                continue;
+            }
+            result = stream.next() => result,
+        };
+        let Some(result) = result else {
+            return Ok(cancelled);
+        };
+        history.record(&result);
+        match &result.outcome {
+            TestOutcome::Passed => summary.passed += 1,
+            TestOutcome::Failed { .. } | TestOutcome::XPassed => summary.failed += 1,
+            TestOutcome::Skipped { .. } => summary.skipped += 1,
+            TestOutcome::Error { .. } => summary.errors += 1,
+            TestOutcome::XFailed { .. } => summary.xfailed += 1,
+            TestOutcome::Todo { .. } => summary.todo += 1,
+        }
+        send_notification(
+            outbound_tx,
+            NotificationMethod::TestComplete,
+            TestCompleteParams {
+                run_id: run_id.to_owned(),
+                result: result.clone(),
+            },
+        )
+        .await?;
+    }
+}
+
 async fn execute_run(
     run_params: RunParams,
     discoverer: &tokio::sync::Mutex<tryke_discovery::Discoverer>,
     outbound_tx: &mpsc::Sender<Bytes>,
     pool: &WorkerPool,
     history: &mut SchedulingHistory,
-) -> anyhow::Result<(String, RunSummary)> {
+    cancel: &CancellationToken,
+) -> anyhow::Result<RunResponse> {
     let run_id = run_params.run_id.clone();
     // Every server run must execute against current source. A worker that
     // cannot be restarted is still holding the previous interpreter, so fail
     // the run rather than reporting stale results as fresh ones.
-    pool.restart_workers()
-        .await
+    let restarted = cancel.run_until_cancelled(pool.restart_workers()).await;
+    let mut cancelled = restarted.is_none();
+    restarted
+        .unwrap_or(Ok(()))
         .context("Failed to restart workers before run")?;
     let discovery_start = Instant::now();
     let (all_tests, hooks) = {
         let guard = discoverer.lock().await;
         (guard.tests(), guard.hooks())
     };
-    let tests = select_tests(&run_params, all_tests);
+    // A run cancelled before it started still reports itself, with no tests, so
+    // clients see the same notifications for every accepted run.
+    let tests = if cancelled {
+        Vec::new()
+    } else {
+        select_tests(&run_params, all_tests)
+    };
     let discovery_duration = discovery_start.elapsed();
 
     let file_count = tests
@@ -525,48 +632,25 @@ async fn execute_run(
         log::warn!("{}", warning.message);
     }
     let mut stream = pool.submit(partition.units)?;
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut skipped = 0usize;
-    let mut errors = 0usize;
-    let mut xfailed = 0usize;
-    let mut todo = 0usize;
-
-    while let Some(result) = stream.next().await {
-        history.record(&result);
-        match &result.outcome {
-            TestOutcome::Passed => passed += 1,
-            TestOutcome::Failed { .. } | TestOutcome::XPassed => failed += 1,
-            TestOutcome::Skipped { .. } => skipped += 1,
-            TestOutcome::Error { .. } => errors += 1,
-            TestOutcome::XFailed { .. } => xfailed += 1,
-            TestOutcome::Todo { .. } => todo += 1,
-        }
-        send_notification(
-            outbound_tx,
-            NotificationMethod::TestComplete,
-            TestCompleteParams {
-                run_id: run_id.clone(),
-                result: result.clone(),
-            },
-        )
-        .await?;
-    }
+    let mut summary = RunSummary::default();
+    cancelled |= stream_results(
+        &mut stream,
+        &run_id,
+        outbound_tx,
+        history,
+        cancel,
+        &mut summary,
+    )
+    .await?;
 
     let test_duration = test_start.elapsed();
     let summary = RunSummary {
-        passed,
-        failed,
-        skipped,
-        errors,
-        xfailed,
-        todo,
         duration: discovery_duration + test_duration,
         discovery_duration: Some(discovery_duration),
         test_duration: Some(test_duration),
         file_count,
         start_time: Some(start_time),
-        changed_selection: None,
+        ..summary
     };
     send_notification(
         outbound_tx,
@@ -574,11 +658,16 @@ async fn execute_run(
         RunCompleteParams {
             run_id: run_id.clone(),
             summary: summary.clone(),
+            cancelled,
         },
     )
     .await?;
 
-    Ok((run_id, summary))
+    Ok(RunResponse {
+        run_id,
+        summary,
+        cancelled,
+    })
 }
 
 /// Processes one newline-delimited JSON-RPC request.
@@ -590,6 +679,7 @@ pub(crate) async fn handle_request(
     discoverer: &Arc<Mutex<tryke_discovery::Discoverer>>,
     outbound_tx: &mpsc::Sender<Bytes>,
     run_tx: &mpsc::Sender<RunRequest>,
+    active_runs: &ActiveRuns,
 ) -> anyhow::Result<Option<Bytes>> {
     let Ok(req) = serde_json::from_str::<Request>(line.trim()) else {
         return Ok(None);
@@ -597,6 +687,15 @@ pub(crate) async fn handle_request(
     let id = req.id.clone().unwrap_or(Value::Null);
 
     let response = match &req.method {
+        RequestMethod::Initialize => Response::new(
+            id,
+            InitializeResponse {
+                version: env!("CARGO_PKG_VERSION"),
+                capabilities: Capabilities { cancel: true },
+            },
+        )
+        .into_json_line()?,
+        RequestMethod::Cancel => handle_cancel(req.id, req.params, active_runs)?,
         RequestMethod::Ping => Response::new(id, "pong").into_json_line()?,
         RequestMethod::Discover => {
             // `discover` takes no parameters — the server already knows
@@ -620,39 +719,7 @@ pub(crate) async fn handle_request(
             return handle_did_change(req.id.clone(), req.params.clone(), discoverer, outbound_tx)
                 .await;
         }
-        RequestMethod::Run => {
-            let Some(params) = req.params else {
-                return Ok(Some(
-                    ErrorResponse::new(
-                        req.id,
-                        INVALID_PARAMS,
-                        "method 'run' requires params with run_id".to_string(),
-                    )
-                    .into_json_line()?,
-                ));
-            };
-            let run_params = match serde_json::from_value::<RunParams>(params) {
-                Ok(rp) => rp,
-                Err(e) => {
-                    return Ok(Some(
-                        ErrorResponse::new(
-                            req.id,
-                            INVALID_PARAMS,
-                            format!("invalid params for 'run': {e}"),
-                        )
-                        .into_json_line()?,
-                    ));
-                }
-            };
-            run_tx
-                .send(RunRequest {
-                    id,
-                    params: run_params,
-                })
-                .await
-                .map_err(|_| anyhow::anyhow!("Run dispatcher is closed"))?;
-            return Ok(None);
-        }
+        RequestMethod::Run => return handle_run(req.id, req.params, run_tx, active_runs).await,
         RequestMethod::Unknown(method) => ErrorResponse::new(
             req.id,
             METHOD_NOT_FOUND,
@@ -661,6 +728,61 @@ pub(crate) async fn handle_request(
         .into_json_line()?,
     };
     Ok(Some(response))
+}
+
+fn handle_cancel(
+    id: Option<Value>,
+    params: Option<Value>,
+    active_runs: &ActiveRuns,
+) -> serde_json::Result<Bytes> {
+    match serde_json::from_value::<CancelParams>(params.unwrap_or_default()) {
+        Ok(CancelParams { run_id }) => Response::new(
+            id.unwrap_or_default(),
+            CancelResponse {
+                accepted: active_runs.cancel(&run_id),
+            },
+        )
+        .into_json_line(),
+        Err(error) => ErrorResponse::new(
+            id,
+            INVALID_PARAMS,
+            format!("invalid params for 'cancel': {error}"),
+        )
+        .into_json_line(),
+    }
+}
+
+/// Queues a run. The dispatcher sends its response, so `None` means accepted.
+async fn handle_run(
+    id: Option<Value>,
+    params: Option<Value>,
+    run_tx: &mpsc::Sender<RunRequest>,
+    active_runs: &ActiveRuns,
+) -> anyhow::Result<Option<Bytes>> {
+    let invalid = |id, message| -> anyhow::Result<Option<Bytes>> {
+        Ok(Some(
+            ErrorResponse::new(id, INVALID_PARAMS, message).into_json_line()?,
+        ))
+    };
+    let Some(params) = params else {
+        return invalid(id, "method 'run' requires params with run_id".to_string());
+    };
+    let params = match serde_json::from_value::<RunParams>(params) {
+        Ok(params) => params,
+        Err(error) => return invalid(id, format!("invalid params for 'run': {error}")),
+    };
+    let Some(active) = active_runs.register(&params.run_id) else {
+        return invalid(id, format!("run_id already in use: {}", params.run_id));
+    };
+    run_tx
+        .send(RunRequest {
+            id: id.unwrap_or_default(),
+            params,
+            active,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Run dispatcher is closed"))?;
+    Ok(None)
 }
 
 async fn handle_did_change(
@@ -806,7 +928,14 @@ mod tests {
         run_lock: &Mutex<()>,
     ) -> anyhow::Result<Option<Bytes>> {
         let (run_tx, mut run_rx) = mpsc::channel(1);
-        let response = super::handle_request(line, discoverer, outbound_tx, &run_tx).await?;
+        let response = super::handle_request(
+            line,
+            discoverer,
+            outbound_tx,
+            &run_tx,
+            &ActiveRuns::default(),
+        )
+        .await?;
         if response.is_some() {
             return Ok(response);
         }
@@ -816,17 +945,16 @@ mod tests {
             .await
             .context("Queued request was not available to the test harness")?;
         let _run_guard = run_lock.lock().await;
-        let (run_id, summary) = execute_run(
+        let run = execute_run(
             request.params,
             discoverer,
             outbound_tx,
             worker_pool,
             &mut SchedulingHistory::default(),
+            &request.active.cancel,
         )
         .await?;
-        Ok(Some(
-            Response::new(request.id, RunResponse { run_id, summary }).into_json_line()?,
-        ))
+        Ok(Some(Response::new(request.id, run).into_json_line()?))
     }
 
     fn make_discoverer(dir: &TestProject) -> Arc<Mutex<Discoverer>> {
@@ -1997,6 +2125,56 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    async fn cancelled_run_reports_tests_that_already_finished() -> anyhow::Result<()> {
+        let dir = make_root();
+        dir.write(
+            "test_order.py",
+            "import pathlib\nimport time\n\nfrom tryke import test\n\n\n\
+             @test\ndef finishes(): ...\n\n\n\
+             @test\ndef hangs():\n    \
+             pathlib.Path(__file__).with_name(\"started\").touch()\n    time.sleep(30)\n",
+        )?;
+        let root = dir.root();
+        let mut discoverer = scheduling_discoverer(root);
+        discoverer.rediscover();
+        let pool = scheduling_pool(root).await;
+        let units = plan_work_units(
+            discoverer.tests(),
+            &discoverer.hooks(),
+            DistMode::File,
+            ScheduleOptions::default(),
+        )
+        .units;
+        let mut stream = pool.submit(units)?;
+        // One worker runs the file in order, so the first result is waiting.
+        time::timeout(Duration::from_secs(10), async {
+            while !root.join("started").exists() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(8);
+        let mut summary = RunSummary::default();
+        let cancelled = stream_results(
+            &mut stream,
+            "r",
+            &outbound_tx,
+            &mut SchedulingHistory::default(),
+            &cancel,
+            &mut summary,
+        )
+        .await?;
+
+        assert!(cancelled);
+        assert_eq!((summary.passed, summary.errors), (1, 0));
+        assert!(outbound_rx.try_recv().is_ok(), "missing test_complete");
+        pool.shutdown().await
+    }
+
     fn find_test(tests: &[TestItem], name: &str) -> anyhow::Result<TestItem> {
         tests
             .iter()
@@ -2268,6 +2446,7 @@ mod tests {
             &disc,
             &outbound_tx,
             &run_tx,
+            &ActiveRuns::default(),
         )
         .await?;
         assert!(

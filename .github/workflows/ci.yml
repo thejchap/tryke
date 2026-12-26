@@ -90,7 +90,7 @@ jobs:
       # Cargo checks out the ruff repository, which has paths over 260 characters.
       - if: runner.os == 'Windows'
         run: git config --global core.longpaths true
-      - run: uv sync
+      - run: uv sync --locked
       - run: rustup show
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: taiki-e/install-action@v2.90.11

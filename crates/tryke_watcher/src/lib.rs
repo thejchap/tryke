@@ -87,6 +87,8 @@ impl ChangeQueue {
         let mut rescan = false;
         while let Ok(event) = self.rx.try_recv() {
             rescan |= matches!(event, WatchEvent::Rescan);
+            // The discarded change may have made recorded signatures stale.
+            self.change_filter = ChangeFilter::default();
         }
         rescan
     }
@@ -406,6 +408,29 @@ mod tests {
             .expect("queue error")
             .expect("queue closed");
         assert_eq!(batch, FileChangeBatch::Paths(vec![path]));
+    }
+
+    #[tokio::test]
+    async fn deletion_is_reported_after_discarding_a_recreation() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("test_example.py");
+        let (events, mut changes) = ChangeQueue::channel();
+        let deleted = Some(FileChangeBatch::Paths(vec![path.clone()]));
+
+        assert!(events.send(WatchEvent::Paths(vec![path.clone()])).is_ok());
+        assert_eq!(changes.next_batch().await.expect("queue error"), deleted);
+
+        fs::write(&path, "x = 1").expect("recreate");
+        assert!(events.send(WatchEvent::Paths(vec![path.clone()])).is_ok());
+        changes.discard_pending();
+
+        fs::remove_file(&path).expect("delete");
+        assert!(events.send(WatchEvent::Paths(vec![path])).is_ok());
+        let batch = tokio::time::timeout(Duration::from_secs(1), changes.next_batch())
+            .await
+            .expect("deletion was not reported")
+            .expect("queue error");
+        assert_eq!(batch, deleted);
     }
 
     // Only Linux can leave a folder unwatched after dropping events.

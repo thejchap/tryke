@@ -11,7 +11,6 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1"
-ignore = { workspace = true }
 log = "0.4"
 notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }

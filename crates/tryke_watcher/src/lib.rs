@@ -5,7 +5,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use ignore::{DirEntry, WalkBuilder};
 use log::debug;
 use notify::{Config, EventKindMask, RecommendedWatcher};
 use notify_debouncer_mini::{
@@ -13,7 +12,7 @@ use notify_debouncer_mini::{
     new_debouncer_opt,
 };
 use tokio::sync::mpsc;
-use tryke_discovery::build_change_set_ignore;
+use tryke_discovery::{build_change_set_ignore, files_in_folders};
 
 const DEBOUNCE_DELAY: Duration = Duration::from_millis(50);
 
@@ -84,11 +83,12 @@ impl ChangeQueue {
 
     /// Returns whether a rescan was among the discarded events.
     fn discard_pending(&mut self) -> bool {
+        // Discarded changes make recorded signatures stale. So does a change
+        // the debouncer still holds, which is not in the queue yet.
+        self.change_filter = ChangeFilter::default();
         let mut rescan = false;
         while let Ok(event) = self.rx.try_recv() {
             rescan |= matches!(event, WatchEvent::Rescan);
-            // The discarded change may have made recorded signatures stale.
-            self.change_filter = ChangeFilter::default();
         }
         rescan
     }
@@ -109,37 +109,6 @@ fn relevant_paths(
         .into_iter()
         .filter(|path| is_python(path) || !path.is_file())
         .filter(|path| !is_ignored(path))
-        .collect()
-}
-
-/// Returns every file under `folders` that a full discovery scan would consider.
-///
-/// The walk starts at `root` because a walk always enters the folder it starts
-/// at, even one that a full scan skips for being hidden. One walk covers all
-/// folders, so that adding many together stays fast.
-fn files_in_folders(
-    root: &Path,
-    folders: HashSet<PathBuf>,
-    is_skipped: impl Fn(&Path) -> bool + Send + Sync + 'static,
-) -> Vec<PathBuf> {
-    if folders.is_empty() {
-        return Vec::new();
-    }
-    let parents: HashSet<PathBuf> = folders
-        .iter()
-        .flat_map(|folder| folder.ancestors().map(Path::to_path_buf))
-        .collect();
-    WalkBuilder::new(root)
-        .filter_entry(move |entry| {
-            let path = entry.path();
-            let is_wanted =
-                parents.contains(path) || path.ancestors().any(|path| folders.contains(path));
-            is_wanted && !is_skipped(path)
-        })
-        .build()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-        .map(DirEntry::into_path)
         .collect()
 }
 
@@ -192,7 +161,9 @@ impl FileWatcher {
                         .collect();
                     // Linux subscribes to a new folder only after it appears,
                     // so files saved straight into it produce no event of
-                    // their own. Other platforms report them.
+                    // their own. Discovery would find them too, but listing
+                    // them here records their signatures, so that a late event
+                    // does not run their tests again.
                     if cfg!(target_os = "linux") {
                         let folders = paths
                             .iter()
@@ -410,31 +381,6 @@ mod tests {
         assert_eq!(paths, vec![python, removed_folder]);
     }
 
-    #[test]
-    fn files_in_folders_lists_nested_files_and_skips_ignored_folders() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let package = directory.path().join("package");
-        let module = package.join("nested/module.py");
-        let ignored = package.join("ignored/skipped.py");
-        let hidden = directory.path().join(".hidden");
-        let sibling = directory.path().join("sibling.py");
-        for file in [&module, &ignored, &hidden.join("skipped.py"), &sibling] {
-            fs::create_dir_all(file.parent().expect("parent")).expect("create folder");
-            fs::write(file, "").expect("write");
-        }
-
-        let list = |folder: &Path| {
-            files_in_folders(
-                directory.path(),
-                HashSet::from([folder.to_path_buf()]),
-                |path| path.ends_with("ignored"),
-            )
-        };
-
-        assert_eq!(list(&package), [module]);
-        assert!(list(&hidden).is_empty());
-    }
-
     // Only Linux reports files being opened.
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -539,25 +485,30 @@ mod tests {
 
     #[tokio::test]
     async fn deletion_is_reported_after_discarding_a_recreation() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let path = directory.path().join("test_example.py");
-        let (events, mut changes) = ChangeQueue::channel();
-        let deleted = Some(FileChangeBatch::Paths(vec![path.clone()]));
+        // The recreation may still be in the debouncer rather than the queue.
+        for queued in [true, false] {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let path = directory.path().join("test_example.py");
+            let (events, mut changes) = ChangeQueue::channel();
+            let deleted = Some(FileChangeBatch::Paths(vec![path.clone()]));
 
-        assert!(events.send(WatchEvent::Paths(vec![path.clone()])).is_ok());
-        assert_eq!(changes.next_batch().await.expect("queue error"), deleted);
+            assert!(events.send(WatchEvent::Paths(vec![path.clone()])).is_ok());
+            assert_eq!(changes.next_batch().await.expect("queue error"), deleted);
 
-        fs::write(&path, "x = 1").expect("recreate");
-        assert!(events.send(WatchEvent::Paths(vec![path.clone()])).is_ok());
-        changes.discard_pending();
+            fs::write(&path, "x = 1").expect("recreate");
+            if queued {
+                assert!(events.send(WatchEvent::Paths(vec![path.clone()])).is_ok());
+            }
+            changes.discard_pending();
 
-        fs::remove_file(&path).expect("delete");
-        assert!(events.send(WatchEvent::Paths(vec![path])).is_ok());
-        let batch = tokio::time::timeout(Duration::from_secs(1), changes.next_batch())
-            .await
-            .expect("deletion was not reported")
-            .expect("queue error");
-        assert_eq!(batch, deleted);
+            fs::remove_file(&path).expect("delete");
+            assert!(events.send(WatchEvent::Paths(vec![path])).is_ok());
+            let batch = tokio::time::timeout(Duration::from_secs(1), changes.next_batch())
+                .await
+                .expect("deletion was not reported")
+                .expect("queue error");
+            assert_eq!(batch, deleted);
+        }
     }
 
     // Only Linux lists new folders.

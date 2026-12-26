@@ -2232,6 +2232,7 @@ name = "tryke_watcher"
 version = "0.0.30"
 dependencies = [
  "anyhow",
+ "ignore",
  "log",
  "notify",
  "notify-debouncer-mini",

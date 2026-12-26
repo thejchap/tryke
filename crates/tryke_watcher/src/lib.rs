@@ -4,6 +4,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use ignore::{DirEntry, WalkBuilder};
 use log::debug;
 use notify::RecommendedWatcher;
 use notify_debouncer_mini::{DebounceEventResult, DebouncedEvent, Debouncer, new_debouncer};
@@ -74,18 +75,71 @@ impl ChangeQueue {
     }
 }
 
-fn relevant_paths(events: Vec<DebouncedEvent>, is_ignored: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
-    events
+fn relevant_paths(
+    paths: impl IntoIterator<Item = PathBuf>,
+    is_ignored: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    paths
         .into_iter()
-        .filter(|event| {
-            event
-                .path
-                .extension()
-                .is_some_and(|extension| extension == "py")
-        })
-        .filter(|event| !is_ignored(&event.path))
-        .map(|event| event.path)
+        .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
+        .filter(|path| !is_ignored(path))
         .collect()
+}
+
+/// Finds files that were saved into a new folder before the OS watcher
+/// subscribed to it, which produce no event of their own.
+///
+/// Known folders are not listed again: listing a folder opens it, which can
+/// itself be reported as an event and would repeat forever. The creation time
+/// distinguishes a folder that was deleted and recreated between two events.
+struct KnownFolders(HashMap<PathBuf, Option<SystemTime>>);
+
+impl KnownFolders {
+    fn scan(root: &Path, is_ignored: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        let folders = WalkBuilder::new(root)
+            .standard_filters(false)
+            .filter_entry(move |entry| entry.depth() == 0 || !is_ignored(entry.path()))
+            .build()
+            .filter_map(Result::ok)
+            .filter(is_folder)
+            .map(|entry| (entry.path().to_path_buf(), created(entry.path())))
+            .collect();
+        Self(folders)
+    }
+
+    /// If `path` is a folder not seen before, returns every file inside it
+    /// that a full discovery scan would consider.
+    fn files_in_new_folder(&mut self, path: &Path) -> Vec<PathBuf> {
+        if !path.is_dir() {
+            self.0.remove(path);
+            return Vec::new();
+        }
+        if self
+            .0
+            .get(path)
+            .is_some_and(|known| *known == created(path))
+        {
+            return Vec::new();
+        }
+        let mut files = Vec::new();
+        for entry in WalkBuilder::new(path).build().filter_map(Result::ok) {
+            if is_folder(&entry) {
+                let created = created(entry.path());
+                self.0.insert(entry.into_path(), created);
+            } else {
+                files.push(entry.into_path());
+            }
+        }
+        files
+    }
+}
+
+fn is_folder(entry: &DirEntry) -> bool {
+    entry.file_type().is_some_and(|kind| kind.is_dir())
+}
+
+fn created(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.created().ok()
 }
 
 /// Watches a project for meaningful Python file changes.
@@ -105,14 +159,25 @@ impl FileWatcher {
     /// `root`.
     pub fn spawn(root: &Path, excludes: &[String]) -> anyhow::Result<Self> {
         let gitignore = build_change_set_ignore(root, excludes);
+        let is_ignored = move |path: &Path| {
+            gitignore
+                .matched_path_or_any_parents(path, path.is_dir())
+                .is_ignore()
+        };
+        let mut known_folders = KnownFolders::scan(root, is_ignored.clone());
         let (tx, changes) = ChangeQueue::channel();
         let mut debouncer = new_debouncer(DEBOUNCE_DELAY, move |result: DebounceEventResult| {
             let event = match result {
-                Ok(events) => WatchEvent::Paths(relevant_paths(events, |path| {
-                    gitignore
-                        .matched_path_or_any_parents(path, false)
-                        .is_ignore()
-                })),
+                Ok(events) => {
+                    let mut paths = Vec::new();
+                    for DebouncedEvent { path, .. } in events {
+                        if !is_ignored(&path) {
+                            paths.extend(known_folders.files_in_new_folder(&path));
+                            paths.push(path);
+                        }
+                    }
+                    WatchEvent::Paths(relevant_paths(paths, &is_ignored))
+                }
                 Err(error) => WatchEvent::Error(format!("{error:?}")),
             };
             let _ = tx.send(event);
@@ -194,7 +259,6 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use notify_debouncer_mini::DebouncedEventKind;
 
     #[test]
     fn change_filter_drops_unchanged_paths() {
@@ -251,17 +315,41 @@ mod tests {
         let python = directory.path().join("test_example.py");
         let ignored = directory.path().join("ignored.py");
         let text = directory.path().join("notes.txt");
-        let event = |path| DebouncedEvent {
-            path,
-            kind: DebouncedEventKind::Any,
-        };
 
-        let paths = relevant_paths(
-            vec![event(python.clone()), event(ignored.clone()), event(text)],
-            |path| path == ignored,
-        );
+        let paths = relevant_paths([python.clone(), ignored.clone(), text], |path| {
+            path == ignored
+        });
 
         assert_eq!(paths, vec![python]);
+    }
+
+    #[test]
+    fn files_in_new_folder_lists_each_new_folder_once() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        let existing = root.join("existing");
+        fs::create_dir(&existing).expect("create existing folder");
+        fs::write(existing.join("old.py"), "").expect("write");
+        let mut folders = KnownFolders::scan(root, |_| false);
+        assert!(folders.files_in_new_folder(&existing).is_empty());
+
+        let package = root.join("package");
+        let nested = package.join("nested");
+        let module = nested.join("module.py");
+        fs::create_dir_all(&nested).expect("create package");
+        fs::write(&module, "").expect("write");
+        assert_eq!(
+            folders.files_in_new_folder(&package),
+            std::slice::from_ref(&module)
+        );
+        assert!(folders.files_in_new_folder(&package).is_empty());
+        assert!(folders.files_in_new_folder(&nested).is_empty());
+
+        fs::remove_dir_all(&package).expect("remove package");
+        assert!(folders.files_in_new_folder(&package).is_empty());
+        fs::create_dir_all(&nested).expect("recreate package");
+        fs::write(&module, "").expect("write");
+        assert_eq!(folders.files_in_new_folder(&package), [module]);
     }
 
     #[tokio::test]

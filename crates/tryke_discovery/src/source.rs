@@ -536,7 +536,7 @@ fn extract_depends_from_params(
                     .and_then(|a| find_depends_in_annotated(a, top_body, aliases))
             });
         let Some(call) = call else { continue };
-        let line = u32::try_from(line_index.line_index(call.range.start()).get()).unwrap_or(0);
+        let line = u32::try_from(line_index.line_index(call.range().start()).get()).unwrap_or(0);
         let display_file = file.strip_prefix(root).unwrap_or(file).display();
         let param_name = param.parameter.name.id.as_str();
         match call.arguments.args.first() {
@@ -2414,8 +2414,22 @@ def test_fn():
 ";
         let (dir, file) = write_source(source);
         let parsed = parse_tests_from_file(dir.path(), &[dir.path().to_path_buf()], &file);
-        assert_eq!(parsed.tests.len(), 0);
+        // The test stays discovered so that Python reports the syntax error.
+        assert_eq!(parsed.tests.len(), 1);
+        assert_eq!(parsed.tests[0].expected_assertions.len(), 0);
         assert!(parsed.errors.is_empty());
+    }
+
+    #[test]
+    fn deeply_nested_source_does_not_overflow_the_stack() {
+        let source = format!(
+            "@test\ndef test_fn():\n    x = {}1{}\n",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        );
+        let (dir, file) = write_source(&source);
+        let parsed = parse_tests_from_file(dir.path(), &[dir.path().to_path_buf()], &file);
+        assert_eq!(parsed.tests.len(), 1);
     }
 
     #[test]

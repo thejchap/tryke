@@ -1026,16 +1026,16 @@ struct MatcherArg {
 }
 
 fn try_extract_assertion(
-    call: &ruff_python_ast::ExprCall,
+    mut call: &ruff_python_ast::ExprCall,
     source: &str,
     line_index: &LineIndex,
 ) -> Option<ExpectedAssertion> {
     // Unwrap `.fatal()`: expect(x).to_equal(y).fatal() wraps the assertion call
-    if let Expr::Attribute(attr) = call.func.as_ref()
+    while let Expr::Attribute(attr) = call.func.as_ref()
         && attr.attr.id.as_str() == "fatal"
         && let Expr::Call(inner_call) = attr.value.as_ref()
     {
-        return try_extract_assertion(inner_call, source, line_index);
+        call = inner_call;
     }
 
     let Expr::Attribute(outer_attr) = call.func.as_ref() else {
@@ -1101,23 +1101,22 @@ fn try_extract_assertion(
     })
 }
 
+/// Uses an explicit stack because the parser accepts calls nested deeply enough
+/// to overflow the thread's stack.
 fn collect_assertions_from_expr(
     expr: &Expr,
     source: &str,
     line_index: &LineIndex,
     out: &mut Vec<ExpectedAssertion>,
 ) {
-    if let Expr::Call(call) = expr {
-        if let Some(a) = try_extract_assertion(call, source, line_index) {
-            out.push(a);
-            for arg in &call.arguments.args {
-                collect_assertions_from_expr(arg, source, line_index, out);
-            }
-            return;
-        }
-        collect_assertions_from_expr(&call.func, source, line_index, out);
-        for arg in &call.arguments.args {
-            collect_assertions_from_expr(arg, source, line_index, out);
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        let Expr::Call(call) = expr else { continue };
+        // Push in reverse so that assertions come out in source order.
+        pending.extend(call.arguments.args.iter().rev());
+        match try_extract_assertion(call, source, line_index) {
+            Some(assertion) => out.push(assertion),
+            None => pending.push(&call.func),
         }
     }
 }
@@ -1192,27 +1191,29 @@ fn extract_expected_assertions(
 
 /// Returns `true` if any expression in the tree is a dynamic import call:
 /// `importlib.import_module(...)` or `__import__(...)`.
+///
+/// Uses an explicit stack for the same reason as `collect_assertions_from_expr`.
 fn expr_has_dynamic_import(expr: &Expr) -> bool {
-    match expr {
-        Expr::Call(call) => {
-            let is_dynamic = match call.func.as_ref() {
-                // __import__(...)
-                Expr::Name(n) => n.id.as_str() == "__import__",
-                // importlib.import_module(...)
-                Expr::Attribute(a) => {
-                    a.attr.id.as_str() == "import_module"
-                        && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "importlib")
-                }
-                _ => false,
-            };
-            if is_dynamic {
-                return true;
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        let Expr::Call(call) = expr else { continue };
+        let is_dynamic = match call.func.as_ref() {
+            // __import__(...)
+            Expr::Name(n) => n.id.as_str() == "__import__",
+            // importlib.import_module(...)
+            Expr::Attribute(a) => {
+                a.attr.id.as_str() == "import_module"
+                    && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "importlib")
             }
-            expr_has_dynamic_import(&call.func)
-                || call.arguments.args.iter().any(expr_has_dynamic_import)
+            _ => false,
+        };
+        if is_dynamic {
+            return true;
         }
-        _ => false,
+        pending.push(&call.func);
+        pending.extend(&call.arguments.args);
     }
+    false
 }
 
 fn stmt_has_dynamic_import(stmt: &Stmt) -> bool {
@@ -2422,14 +2423,34 @@ def test_fn():
 
     #[test]
     fn deeply_nested_source_does_not_overflow_the_stack() {
-        let source = format!(
-            "@test\ndef test_fn():\n    x = {}1{}\n",
-            "(".repeat(5000),
-            ")".repeat(5000)
-        );
-        let (dir, file) = write_source(&source);
-        let parsed = parse_tests_from_file(dir.path(), &[dir.path().to_path_buf()], &file);
-        assert_eq!(parsed.tests.len(), 1);
+        let depth = 5000;
+        let nested_args = format!("{}1{}", "f(".repeat(depth), ")".repeat(depth));
+        let chained_calls = format!("f{}", "()".repeat(depth));
+        let chained_fatal = format!("expect(1).to_equal(1){}", ".fatal()".repeat(depth));
+        for expr in [nested_args, chained_calls, chained_fatal] {
+            let source = format!("{expr}\n\n@test\ndef test_fn():\n    {expr}\n");
+            let (dir, file) = write_source(&source);
+            let parsed = parse_tests_from_file(dir.path(), &[dir.path().to_path_buf()], &file);
+            assert_eq!(parsed.tests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn collects_nested_assertions_in_source_order() {
+        let source = "@test
+def test_fn():
+    g(expect(a).to_equal(1), h(expect(b).to_equal(2)), expect(c).to_equal(expect(d).to_equal(3)))(
+        expect(e).to_equal(4).fatal().fatal()
+    )
+";
+        let (dir, file) = write_source(source);
+        let items = parse_tests_from_file(dir.path(), &[dir.path().to_path_buf()], &file).tests;
+        let subjects: Vec<_> = items[0]
+            .expected_assertions
+            .iter()
+            .map(|a| a.subject.as_str())
+            .collect();
+        assert_eq!(subjects, ["a", "b", "c", "d", "e"]);
     }
 
     #[test]

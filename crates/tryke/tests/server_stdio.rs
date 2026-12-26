@@ -331,6 +331,9 @@ fn cancel_kills_a_running_test_and_the_next_runs_pass() -> io::Result<()> {
     let run = session.read_response();
     assert_eq!(run["id"], 1, "{run}");
     assert_eq!(run["result"]["cancelled"], true, "{run}");
+    // The held test passes if it is left to finish, and the queued run would
+    // then replace its worker, so a dead worker alone does not prove the kill.
+    assert_eq!(run["result"]["summary"]["passed"], 0, "{run}");
     // A Windows venv's python.exe starts the real interpreter as a child,
     // which may exit just after the process the server killed.
     let deadline = Instant::now() + Duration::from_secs(5);

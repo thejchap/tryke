@@ -531,8 +531,12 @@ impl Discoverer {
         }
 
         let affected_modules = self.affected_modules(&paths);
+        // A deleted or shadowed file loses its importers during the update, so
+        // collect them from the old graph as well as the new one.
+        let mut affected_files = self.affected_files(&paths);
         self.rediscover_changed(&paths);
-        let affected_tests = self.tests_for_changed(&paths);
+        affected_files.extend(self.affected_files(&paths));
+        let affected_tests = self.tests_in(&affected_files);
         ChangeImpact {
             paths,
             affected_modules,
@@ -547,12 +551,13 @@ impl Discoverer {
             changed.len()
         );
         let mut touched: Vec<PathBuf> = Vec::new();
+        let mut project_files_changed = false;
         for path in &changed {
             if path.extension().is_some_and(|ext| ext == "py") {
                 if path.exists() {
                     let text = std::fs::read_to_string(path).unwrap_or_default();
                     self.upsert_source(path, text);
-                    self.project_files.insert(path.clone());
+                    project_files_changed |= self.project_files.insert(path.clone());
                     touched.push(path.clone());
                 } else {
                     trace!(
@@ -561,7 +566,7 @@ impl Discoverer {
                     );
                     self.import_graph.remove(path);
                     self.inputs.remove(path);
-                    self.project_files.remove(path);
+                    project_files_changed |= self.project_files.remove(path);
                     self.results.remove(path);
                     self.cache.remove(path);
                 }
@@ -570,11 +575,6 @@ impl Discoverer {
         for path in &touched {
             if let Some(file) = self.inputs.get(path).copied() {
                 let result = discover_file(&self.db, file);
-                let imports = crate::resolve_import_candidate_groups(
-                    &result.import_candidates,
-                    &self.project_files,
-                );
-                self.import_graph.update(path.clone(), imports);
                 if result.dynamic_imports {
                     self.import_graph.mark_always_dirty(path.clone());
                 } else {
@@ -586,6 +586,22 @@ impl Discoverer {
                     self.cache.insert(path.clone(), key, result.clone());
                 }
                 self.results.insert(path.clone(), result);
+            }
+        }
+        // Adding or removing a file can change what imports in unchanged files
+        // resolve to, so relink every file in that case.
+        let relink: Vec<&PathBuf> = if project_files_changed {
+            self.results.keys().collect()
+        } else {
+            touched.iter().collect()
+        };
+        for path in relink {
+            if let Some(result) = self.results.get(path) {
+                let imports = crate::resolve_import_candidate_groups(
+                    &result.import_candidates,
+                    &self.project_files,
+                );
+                self.import_graph.update(path.clone(), imports);
             }
         }
         if let Err(err) = self.cache.save() {
@@ -647,16 +663,7 @@ impl Discoverer {
 
     /// Returns only tests whose source file is transitively affected by the changed paths.
     pub fn tests_for_changed(&self, changed: &[PathBuf]) -> Vec<TestItem> {
-        let affected = self.affected_files(changed);
-        let tests: Vec<TestItem> = self
-            .tests()
-            .into_iter()
-            .filter(|t| {
-                t.file_path
-                    .as_ref()
-                    .is_some_and(|rel| affected.contains(&self.root.join(rel)))
-            })
-            .collect();
+        let tests = self.tests_in(&self.affected_files(changed));
         debug!(
             "Tests_for_changed: {:?} → {} tests",
             Self::canonicalize_paths(changed)
@@ -666,6 +673,17 @@ impl Discoverer {
             tests.len()
         );
         tests
+    }
+
+    fn tests_in(&self, files: &HashSet<PathBuf>) -> Vec<TestItem> {
+        self.tests()
+            .into_iter()
+            .filter(|t| {
+                t.file_path
+                    .as_ref()
+                    .is_some_and(|rel| files.contains(&self.root.join(rel)))
+            })
+            .collect()
     }
 
     /// Returns all files that contain dynamic imports (`importlib.import_module()` or
@@ -1018,6 +1036,37 @@ mod tests {
             !names.contains(&"test_baz"),
             "test_baz should not be affected"
         );
+    }
+
+    #[test]
+    fn apply_changes_reruns_tests_when_missing_import_appears_or_disappears() {
+        let dir = make_project(&[
+            (
+                "test_a.py",
+                "import helper\n@test\ndef uses_helper(): pass\n",
+            ),
+            ("test_b.py", "@test\ndef unrelated(): pass\n"),
+        ]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+        let helper = dir.root().join("helper.py");
+        let mut affected_names = || {
+            discoverer
+                .apply_changes(std::slice::from_ref(&helper))
+                .affected_tests
+                .into_iter()
+                .map(|test| test.name)
+                .collect::<Vec<_>>()
+        };
+
+        fs::write(&helper, "VALUE = 1\n").expect("create helper");
+        assert_eq!(affected_names(), ["uses_helper"], "after create");
+        fs::write(&helper, "VALUE = 22\n").expect("edit helper");
+        assert_eq!(affected_names(), ["uses_helper"], "after edit");
+        fs::remove_file(&helper).expect("delete helper");
+        assert_eq!(affected_names(), ["uses_helper"], "after delete");
+        fs::write(&helper, "VALUE = 1\n").expect("recreate helper");
+        assert_eq!(affected_names(), ["uses_helper"], "after recreate");
     }
 
     #[test]

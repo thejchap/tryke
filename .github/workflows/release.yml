@@ -30,6 +30,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2.9.3
       - uses: astral-sh/setup-uv@v7
+      # Cargo checks out the ruff repository, which has paths over 260 characters.
+      - if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - run: uv build --wheel --out-dir dist
       - uses: actions/upload-artifact@v7
         with:

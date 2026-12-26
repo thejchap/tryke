@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeSet,
+    fs,
     io::{self, BufRead, BufReader},
     process::{Child, Command, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError, channel},
@@ -159,6 +160,25 @@ fn saving_a_package_into_a_new_folder_reruns_its_tests() -> io::Result<()> {
     let session = WatchSession::spawn(&project)?;
 
     project.write("pkg/sub/core.py", "VALUE = 1\n")?;
+    assert_eq!(
+        session.run_after_edit()?,
+        Some(BTreeSet::from(["test_a.py::uses_core".to_owned()]))
+    );
+    Ok(())
+}
+
+#[test]
+fn moving_a_folder_away_reruns_tests_that_import_from_it() -> io::Result<()> {
+    let project = TestProject::with_files([
+        (
+            "test_a.py",
+            "import pkg.core\nfrom tryke import test\n\n@test\ndef uses_core():\n    pass\n",
+        ),
+        ("pkg/core.py", "VALUE = 1\n"),
+    ])?;
+    let session = WatchSession::spawn(&project)?;
+
+    fs::rename(project.root().join("pkg"), project.root().join("renamed"))?;
     assert_eq!(
         session.run_after_edit()?,
         Some(BTreeSet::from(["test_a.py::uses_core".to_owned()]))

@@ -518,11 +518,23 @@ impl Discoverer {
     }
 
     /// Applies eligible project-local Python changes and returns their impact.
+    ///
+    /// A path that no longer exists also stands for the known files below it,
+    /// because moving a folder away reports only the folder.
     pub fn apply_changes(&mut self, paths: &[PathBuf]) -> ChangeImpact {
         let ignore = super::build_change_set_ignore(&self.root, &self.excludes);
         let paths = self
             .filter_in_root(paths)
             .into_iter()
+            .flat_map(|path| {
+                let mut paths = if path.exists() {
+                    Vec::new()
+                } else {
+                    self.known_files_below(&path)
+                };
+                paths.push(path);
+                paths
+            })
             .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
             .filter(|path| !ignore.matched_path_or_any_parents(path, false).is_ignore())
             .collect::<Vec<_>>();
@@ -542,6 +554,14 @@ impl Discoverer {
             affected_modules,
             affected_tests,
         }
+    }
+
+    fn known_files_below(&self, folder: &Path) -> Vec<PathBuf> {
+        self.project_files
+            .iter()
+            .filter(|file| file.as_path() != folder && file.starts_with(folder))
+            .cloned()
+            .collect()
     }
 
     pub fn rediscover_changed(&mut self, changed: &[PathBuf]) -> Vec<TestItem> {
@@ -1041,6 +1061,31 @@ mod tests {
             !names.contains(&"test_baz"),
             "test_baz should not be affected"
         );
+    }
+
+    #[test]
+    fn apply_changes_removes_the_files_of_a_folder_moved_away() {
+        let dir = make_project(&[
+            (
+                "test_a.py",
+                "import pkg.core\n@test\ndef uses_core(): pass\n",
+            ),
+            ("pkg/core.py", "VALUE = 1\n"),
+            ("pkg/test_in.py", "@test\ndef moved(): pass\n"),
+            ("pkg_other/test_b.py", "@test\ndef unrelated(): pass\n"),
+        ]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+        let names = |tests: &[TestItem]| -> Vec<String> {
+            tests.iter().map(|test| test.name.clone()).collect()
+        };
+
+        let outside = tempfile::tempdir().expect("tempdir");
+        fs::rename(dir.root().join("pkg"), outside.path().join("pkg")).expect("move folder");
+        let impact = discoverer.apply_changes(&[dir.root().join("pkg")]);
+
+        assert_eq!(names(&impact.affected_tests), ["uses_core"]);
+        assert_eq!(names(&discoverer.tests()), ["unrelated", "uses_core"]);
     }
 
     #[test]

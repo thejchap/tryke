@@ -94,24 +94,38 @@ impl ChangeQueue {
     }
 }
 
+fn is_python(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "py")
+}
+
+/// Keeps Python files, plus any path that no longer exists: moving a folder
+/// away reports only the folder, not the files that went with it.
 fn relevant_paths(
     paths: impl IntoIterator<Item = PathBuf>,
     is_ignored: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
     paths
         .into_iter()
-        .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
+        .filter(|path| is_python(path) || !path.exists())
         .filter(|path| !is_ignored(path))
         .collect()
 }
 
 /// Returns every file under `folder` that a full discovery scan would consider.
+///
+/// The walk starts at `root` because a walk always enters the folder it starts
+/// at, even one that a full scan skips for being hidden.
 fn files_in_folder(
+    root: &Path,
     folder: &Path,
     is_skipped: impl Fn(&Path) -> bool + Send + Sync + 'static,
 ) -> Vec<PathBuf> {
-    WalkBuilder::new(folder)
-        .filter_entry(move |entry| !is_skipped(entry.path()))
+    let folder = folder.to_path_buf();
+    WalkBuilder::new(root)
+        .filter_entry(move |entry| {
+            let path = entry.path();
+            (folder.starts_with(path) || path.starts_with(&folder)) && !is_skipped(path)
+        })
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
@@ -152,10 +166,13 @@ impl FileWatcher {
         let (tx, changes) = ChangeQueue::channel();
         // Opening a file or folder is not a change. Reporting it would rerun
         // tests when a worker imports a file, and listing a folder below would
-        // trigger itself.
+        // trigger itself. Closing a written file is the only event for edits
+        // made through a memory map.
+        let event_kinds = EventKindMask::CORE | EventKindMask::ACCESS_CLOSE;
         let config = DebouncerConfig::default()
             .with_timeout(DEBOUNCE_DELAY)
-            .with_notify_config(Config::default().with_event_kinds(EventKindMask::CORE));
+            .with_notify_config(Config::default().with_event_kinds(event_kinds));
+        let walk_root = root.to_path_buf();
         let debouncer = new_debouncer_opt(config, move |result: DebounceEventResult| {
             let event = match result {
                 Ok(DebouncedEventBatch::Events(events)) => {
@@ -164,17 +181,19 @@ impl FileWatcher {
                         // Linux subscribes to a new folder only after it
                         // appears, so files saved straight into it produce no
                         // event of their own. Other platforms report them.
-                        // Discovery does not follow linked folders.
-                        if cfg!(target_os = "linux")
-                            && path.is_dir()
-                            && !path.is_symlink()
-                            && !is_skipped_folder(&path)
-                        {
-                            paths.extend(files_in_folder(&path, is_skipped_folder.clone()));
+                        if cfg!(target_os = "linux") && path.is_dir() && !is_skipped_folder(&path) {
+                            let is_skipped = is_skipped_folder.clone();
+                            paths.extend(files_in_folder(&walk_root, &path, is_skipped));
                         }
                         paths.push(path);
                     }
-                    WatchEvent::Paths(relevant_paths(paths, &is_ignored))
+                    WatchEvent::Paths(relevant_paths(paths, |path| {
+                        if is_python(path) {
+                            is_ignored(path)
+                        } else {
+                            is_skipped_folder(path)
+                        }
+                    }))
                 }
                 Ok(batch) => {
                     debug!("File watcher: some changes may have been missed: {batch:?}");
@@ -269,6 +288,13 @@ impl ChangeFilter {
         let mut changed = Vec::with_capacity(paths.len());
         for path in paths {
             let current = FileSignature::from_path(path);
+            if current.is_none() && !is_python(path) {
+                // Files that left with a folder must be reported again if they
+                // return, even unchanged.
+                self.last_seen.retain(|seen, _| !seen.starts_with(path));
+                changed.push(path.clone());
+                continue;
+            }
             if self
                 .last_seen
                 .get(path)
@@ -343,12 +369,20 @@ mod tests {
         let python = directory.path().join("test_example.py");
         let ignored = directory.path().join("ignored.py");
         let text = directory.path().join("notes.txt");
+        fs::write(&text, "").expect("write");
+        let removed_folder = directory.path().join("removed");
 
-        let paths = relevant_paths([python.clone(), ignored.clone(), text], |path| {
-            path == ignored
-        });
+        let paths = relevant_paths(
+            [
+                python.clone(),
+                ignored.clone(),
+                text,
+                removed_folder.clone(),
+            ],
+            |path| path == ignored,
+        );
 
-        assert_eq!(paths, vec![python]);
+        assert_eq!(paths, vec![python, removed_folder]);
     }
 
     #[test]
@@ -357,14 +391,19 @@ mod tests {
         let package = directory.path().join("package");
         let module = package.join("nested/module.py");
         let ignored = package.join("ignored/skipped.py");
-        for file in [&module, &ignored] {
+        let hidden = directory.path().join(".hidden");
+        let sibling = directory.path().join("sibling.py");
+        for file in [&module, &ignored, &hidden.join("skipped.py"), &sibling] {
             fs::create_dir_all(file.parent().expect("parent")).expect("create folder");
             fs::write(file, "").expect("write");
         }
 
-        let files = files_in_folder(&package, |path| path.ends_with("ignored"));
+        let list = |folder: &Path| {
+            files_in_folder(directory.path(), folder, |path| path.ends_with("ignored"))
+        };
 
-        assert_eq!(files, [module]);
+        assert_eq!(list(&package), [module]);
+        assert!(list(&hidden).is_empty());
     }
 
     // Only Linux reports files being opened.
@@ -388,6 +427,49 @@ mod tests {
             .expect("queue closed");
 
         assert_eq!(batch, FileChangeBatch::Paths(vec![edited]));
+    }
+
+    // Only Linux reports closing a written file.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watcher_reports_files_closed_after_writing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonicalize");
+        let edited = root.join("edited.py");
+        fs::write(&edited, "x = 1").expect("write");
+        let mut watcher = FileWatcher::spawn(&root, &[]).expect("watch");
+
+        // Like an edit through a memory map, this produces no write event.
+        drop(fs::File::options().write(true).open(&edited).expect("open"));
+        let batch = tokio::time::timeout(Duration::from_secs(10), watcher.next_batch())
+            .await
+            .expect("no change reported")
+            .expect("queue error");
+
+        assert_eq!(batch, Some(FileChangeBatch::Paths(vec![edited])));
+    }
+
+    // Only Linux lists new folders.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn moving_a_folder_away_and_back_reports_both_moves() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonicalize");
+        let [old, new] = ["old", "new"].map(|name| root.join(name));
+        fs::create_dir(&old).expect("create folder");
+        fs::write(old.join("core.py"), "x = 1").expect("write");
+        let mut watcher = FileWatcher::spawn(&root, &[]).expect("watch");
+
+        for (from, to) in [(&old, &new), (&new, &old), (&old, &new)] {
+            fs::rename(from, to).expect("move folder");
+            let batch = tokio::time::timeout(Duration::from_secs(10), watcher.next_batch())
+                .await
+                .expect("no change reported")
+                .expect("queue error");
+            let mut expected = vec![from.clone(), to.join("core.py")];
+            expected.sort();
+            assert_eq!(batch, Some(FileChangeBatch::Paths(expected)));
+        }
     }
 
     #[tokio::test]

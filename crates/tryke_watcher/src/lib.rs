@@ -7,7 +7,9 @@ use std::{
 use ignore::{DirEntry, WalkBuilder};
 use log::debug;
 use notify::RecommendedWatcher;
-use notify_debouncer_mini::{DebounceEventResult, DebouncedEvent, Debouncer, new_debouncer};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEvent, DebouncedEventBatch, Debouncer, new_debouncer,
+};
 use tokio::sync::mpsc;
 use tryke_discovery::build_change_set_ignore;
 
@@ -168,7 +170,7 @@ impl FileWatcher {
         let (tx, changes) = ChangeQueue::channel();
         let mut debouncer = new_debouncer(DEBOUNCE_DELAY, move |result: DebounceEventResult| {
             let event = match result {
-                Ok(events) => {
+                Ok(DebouncedEventBatch::Events(events)) => {
                     let mut paths = Vec::new();
                     for DebouncedEvent { path, .. } in events {
                         if !is_ignored(&path) {
@@ -177,6 +179,11 @@ impl FileWatcher {
                         }
                     }
                     WatchEvent::Paths(relevant_paths(paths, &is_ignored))
+                }
+                // A rescan notice names no paths, so there is nothing to forward.
+                Ok(batch) => {
+                    debug!("File watcher: some changes may have been missed: {batch:?}");
+                    return;
                 }
                 Err(error) => WatchEvent::Error(format!("{error:?}")),
             };

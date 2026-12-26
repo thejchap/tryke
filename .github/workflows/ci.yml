@@ -93,7 +93,7 @@ jobs:
       - run: uv sync
       - run: rustup show
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.7
         with:
           tool: nextest
       - run: cargo build --verbose

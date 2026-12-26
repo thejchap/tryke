@@ -6,7 +6,6 @@ playground/src/wasm/pkg/
 *.tsbuildinfo
 __pycache__/
 *.pyc
-*.proptest-regressions
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

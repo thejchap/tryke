@@ -1117,6 +1117,30 @@ mod tests {
     }
 
     #[test]
+    fn apply_changes_relinks_an_import_when_the_file_it_used_is_deleted() {
+        let dir = make_project(&[
+            (
+                "test_a.py",
+                "import helper\n@test\ndef uses_helper(): pass\n",
+            ),
+            ("helper.py", "VALUE = 1\n"),
+            ("helper/__init__.py", "VALUE = 2\n"),
+        ]);
+        let mut discoverer = make_discoverer(dir.root(), &[], None);
+        discoverer.rediscover();
+        dir.remove_file("helper.py").expect("remove module");
+        discoverer.apply_changes(&[dir.root().join("helper.py")]);
+
+        let package = dir
+            .write("helper/__init__.py", "VALUE = 33\n")
+            .expect("edit package");
+        let impact = discoverer.apply_changes(&[package]);
+
+        assert_eq!(impact.affected_tests.len(), 1);
+        assert_eq!(impact.affected_tests[0].name, "uses_helper");
+    }
+
+    #[test]
     fn apply_changes_reruns_tests_when_missing_import_appears_or_disappears() {
         let dir = make_project(&[
             (

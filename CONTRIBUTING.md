@@ -45,53 +45,6 @@ then run the suite with:
 cargo nextest run --workspace --all-features
 ```
 
-## fuzz tests
-
-the fuzz tests make random edits to a small python project and check which tests
-rerun. there are two:
-
-- `incremental_discovery_matches_fresh_scan` calls discovery directly. it is part
-  of the normal suite.
-- `watch_reruns_affected_tests_after_random_edits` drives a real
-  `tryke test --watch` process. it is slow, so it only runs when you ask for it.
-
-the edits and the rules for which tests must rerun live in
-`crates/tryke_testing/src/edits.rs`.
-
-**quick check** (a few seconds, always the same 256 sequences):
-
-```bash
-cargo nextest run -p tryke_discovery --test fuzz_edits
-```
-
-**longer run** (about 5 minutes, new sequences each time; note the seed so you can repeat it):
-
-```bash
-seed=$RANDOM; echo "seed: $seed"
-PROPTEST_CASES=20000 PROPTEST_RNG_SEED=$seed \
-  cargo nextest run -p tryke_discovery --test fuzz_edits
-```
-
-**real watch process** (about 3 seconds per sequence, 20 by default):
-
-```bash
-PROPTEST_CASES=100 PROPTEST_RNG_SEED=$RANDOM \
-  cargo nextest run -p tryke --test watch --run-ignored only
-```
-
-**replaying a failure**: a failing run prints the shortest edit sequence it found
-and saves it to a `.proptest-regressions` file next to the test. replay only the
-saved failures with:
-
-```bash
-PROPTEST_CASES=0 cargo nextest run -p tryke_discovery --test fuzz_edits
-```
-
-to replay a failure from CI, copy its `cc ...` line into that file first. use the
-same commit, because changing the edit generator changes what a saved line
-means. for the same reason git ignores the file: once you understand the failure,
-write it as a normal test.
-
 ## updating CLI docs
 
 run `cargo run -p tryke_dev --bin generate-cli-docs --` after changing the Rust CLI definitions

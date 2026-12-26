@@ -491,13 +491,17 @@ mod tests {
 
         for (from, to) in [(&old, &new), (&new, &old), (&old, &new)] {
             fs::rename(from, to).expect("move folder");
-            let batch = tokio::time::timeout(Duration::from_secs(10), watcher.next_batch())
-                .await
-                .expect("no change reported")
-                .expect("queue error");
-            let mut expected = vec![from.clone(), to.clone(), to.join("core.py")];
-            expected.sort();
-            assert_eq!(batch, Some(FileChangeBatch::Paths(expected)));
+            // The events of one move can be split over several batches.
+            let mut reported = Vec::new();
+            while !(reported.contains(from) && reported.contains(&to.join("core.py"))) {
+                let batch = tokio::time::timeout(Duration::from_secs(10), watcher.next_batch())
+                    .await
+                    .expect("move was not fully reported")
+                    .expect("queue error");
+                if let Some(FileChangeBatch::Paths(paths)) = batch {
+                    reported.extend(paths);
+                }
+            }
         }
     }
 

@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ignore::gitignore::Gitignore;
 use log::{debug, trace, warn};
 use rayon::prelude::*;
 use salsa::Setter;
@@ -532,7 +533,7 @@ impl Discoverer {
         let mut paths: BTreeSet<PathBuf> = self.filter_in_root(paths).into_iter().collect();
         paths.retain(|path| !self.was_found_in_folder(path));
         let gone = self.files_gone_from_folders(&paths);
-        let changed = self.files_changed_in_folders(&paths);
+        let changed = self.files_changed_in_folders(&paths, &ignore);
         paths.extend(gone);
         paths.extend(changed.iter().map(|(path, _)| path.clone()));
         self.found_in_folders.extend(changed);
@@ -579,9 +580,13 @@ impl Discoverer {
 
     /// Skips files that match the last scan: Windows reports a folder whenever
     /// a file in it changes, and that must not rerun tests for its neighbors.
-    fn files_changed_in_folders(&self, paths: &BTreeSet<PathBuf>) -> Vec<(PathBuf, FileKey)> {
+    fn files_changed_in_folders(
+        &self,
+        paths: &BTreeSet<PathBuf>,
+        ignore: &Gitignore,
+    ) -> Vec<(PathBuf, FileKey)> {
         let folders = paths.iter().filter(|path| path.is_dir()).cloned().collect();
-        super::files_in_folders(&self.root, folders, |_| false)
+        super::files_in_folders(&self.root, folders, ignore)
             .into_iter()
             .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
             .filter_map(|path| {

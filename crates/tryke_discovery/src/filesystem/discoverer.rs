@@ -1221,13 +1221,13 @@ mod tests {
         ]);
         let mut discoverer = make_discoverer(dir.root(), &[], None);
         discoverer.rediscover();
-        dir.remove_file("helper.py").expect("remove module");
-        discoverer.apply_changes(&[dir.root().join("helper.py")]);
+        // Python picks the package while both exist.
+        dir.remove_file("helper/__init__.py")
+            .expect("remove package");
+        discoverer.apply_changes(&[dir.root().join("helper/__init__.py")]);
 
-        let package = dir
-            .write("helper/__init__.py", "VALUE = 33\n")
-            .expect("edit package");
-        let impact = discoverer.apply_changes(&[package]);
+        let module = dir.write("helper.py", "VALUE = 33\n").expect("edit module");
+        let impact = discoverer.apply_changes(&[module]);
 
         assert_eq!(impact.affected_tests.len(), 1);
         assert_eq!(impact.affected_tests[0].name, "uses_helper");

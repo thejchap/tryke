@@ -12,8 +12,8 @@ pub(crate) fn path_to_module(root: &Path, file: &Path) -> String {
 
 /// The paths a Python importer would try, in order, for a dotted
 /// absolute import `foo.bar` across each configured source root.
-/// Under each root, `root/foo/bar.py` comes before
-/// `root/foo/bar/__init__.py` (matching Python's import precedence);
+/// Under each root, `root/foo/bar/__init__.py` comes before
+/// `root/foo/bar.py` (matching Python's import precedence);
 /// roots earlier in the slice take precedence over later roots.
 /// Candidates that don't start with their root are dropped (they could
 /// never resolve to a project-local file anyway).
@@ -29,7 +29,7 @@ fn candidate_absolute_import_paths(src_roots: &[PathBuf], module_name: &str) -> 
         }
         let py = path.with_extension("py");
         let init = path.join("__init__.py");
-        for candidate in [py, init] {
+        for candidate in [init, py] {
             if candidate.starts_with(root) {
                 out.push(candidate);
             }
@@ -57,7 +57,7 @@ fn candidate_relative_import_paths(root: &Path, base: &Path, module_name: &str) 
     }
     let py = path.with_extension("py");
     let init = path.join("__init__.py");
-    [py, init]
+    [init, py]
         .into_iter()
         .filter(|p| p.starts_with(root))
         .collect()
@@ -65,7 +65,7 @@ fn candidate_relative_import_paths(root: &Path, base: &Path, module_name: &str) 
 
 /// A first-wins group of candidate import paths: the project-local file
 /// is whichever candidate in the group exists first, per Python's
-/// import semantics (plain `.py` before the package `__init__.py`). The
+/// import semantics (the package `__init__.py` before a plain `.py`). The
 /// outer caller resolves against a `HashSet` of enumerated project files.
 pub type ImportCandidateGroup = Vec<PathBuf>;
 
@@ -269,8 +269,8 @@ fn string_list_entries(value: &Expr) -> Option<Vec<&str>> {
 
 /// For each name in `__lazy_modules__`, push a candidate group resolving
 /// it as a sibling submodule (or subpackage) of the declaring file's
-/// directory. Each group preserves Python's `name.py` before
-/// `name/__init__.py` precedence.
+/// directory. Each group preserves Python's `name/__init__.py` before
+/// `name.py` precedence.
 fn push_lazy_module_sibling_groups(
     root: &Path,
     file: &Path,
@@ -2725,6 +2725,23 @@ def my_func():
         let imports =
             extract_local_imports(root, &[root.to_path_buf()], &file, &parsed.syntax().body);
         assert_eq!(imports, vec![sub.join("helpers.py")]);
+    }
+
+    #[test]
+    fn extract_local_imports_prefers_a_package_over_a_module() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let package = root.join("helper");
+        fs::create_dir_all(&package).expect("mkdir");
+        fs::write(package.join("__init__.py"), "").expect("write package");
+        fs::write(root.join("helper.py"), "").expect("write module");
+        for source in ["import helper\n", "from . import helper\n"] {
+            let parsed = parse_module(source).expect("parse");
+            let file = root.join("test_foo.py");
+            let imports =
+                extract_local_imports(root, &[root.to_path_buf()], &file, &parsed.syntax().body);
+            assert_eq!(imports, vec![package.join("__init__.py")], "{source}");
+        }
     }
 
     #[test]

@@ -45,6 +45,52 @@ then run the suite with:
 cargo nextest run --workspace --all-features
 ```
 
+## fuzz tests
+
+the fuzz tests feed random input to tryke and check rules that must always hold.
+the normal suite skips them. CI runs them as a separate `fuzz` check on linux,
+macos and windows.
+
+| target | test | what must hold |
+| --- | --- | --- |
+| discovery | `tryke_discovery/tests/fuzz_edits.rs` | after random edits and folder moves, the right tests are selected and nothing differs from a fresh scan |
+| watch mode | `tryke/tests/watch.rs` | a real `tryke test --watch` reruns the right tests |
+| server | `tryke/tests/fuzz_server.rs` | every message gets one reply, and the server stays up |
+| scheduling | `tryke_runner/tests/fuzz_schedule.rs` | each test is planned once, and tests sharing a fixture stay together |
+| editor plugins | `tryke/tests/fuzz_editors.rs` | damaged output never shows a failure as a pass or loses other results |
+
+the edits, and the rules for which tests must rerun, live in
+`crates/tryke_testing/src/edits.rs`.
+
+**run them all** (add `-E 'binary(fuzz_server)'` for one, or
+`-E 'test(fuzz_watch)'` for watch mode):
+
+```bash
+cargo nextest run --profile fuzz --workspace --all-features
+```
+
+the editor tests need `nvim`, `node` and checkouts of both plugins in `../repos`,
+or in the folder named by `TRYKE_PLUGINS_DIR`. run `npm ci` in `tryke-vscode`
+first.
+
+**try new inputs**: local runs use the same inputs every time. set a seed to change
+them, and a case count to run for longer. note the seed so you can repeat the run:
+
+```bash
+seed=$RANDOM; echo "seed: $seed"
+PROPTEST_CASES=20000 PROPTEST_RNG_SEED=$seed \
+  cargo nextest run --profile fuzz -E 'binary(fuzz_edits)'
+```
+
+**replaying a CI failure**: CI uses its run number as the seed, so each run tries new
+inputs. a failed job prints the command that repeats them. use the same commit,
+because changing a generator changes what a seed means.
+
+**replaying a local failure**: a failing run prints the shortest input it found and
+saves it to a `.proptest-regressions` file next to the test. the next run tries
+saved failures first. `PROPTEST_CASES=0` runs only those. git ignores the file: once
+you understand the failure, write it as a normal test.
+
 ## updating CLI docs
 
 run `cargo run -p tryke_dev --bin generate-cli-docs --` after changing the Rust CLI definitions

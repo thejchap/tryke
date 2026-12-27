@@ -10,7 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tryke_testing::TestProject;
+use proptest::{collection::vec, prelude::*};
+use tryke_testing::{
+    TestProject,
+    edits::{ProjectModel, edit, initial_files},
+    fuzz_config,
+};
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -65,11 +70,16 @@ impl WatchSession {
         Ok(session)
     }
 
-    /// IDs of the tests that ran because of the edit just made.
+    /// IDs of the tests that ran because of the edit just made. Moving a folder
+    /// can arrive as several events, and so cause several runs.
     fn run_after_edit(&self) -> io::Result<Option<BTreeSet<String>>> {
-        let finished = self.next_run(RUN_TIMEOUT)?;
-        self.settle()?;
-        Ok(finished)
+        let Some(mut finished) = self.next_run(RUN_TIMEOUT)? else {
+            return Ok(None);
+        };
+        while let Some(more) = self.next_run(Duration::from_millis(500))? {
+            finished.extend(more);
+        }
+        Ok(Some(finished))
     }
 
     /// Discard runs until none arrives for a while. One save can arrive as
@@ -227,4 +237,37 @@ fn one_save_causes_one_run() -> io::Result<()> {
         assert_eq!(runs, expected, "after save {save}");
     }
     Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        // Every shrink attempt starts a new watch process.
+        max_shrink_iters: 40,
+        ..fuzz_config(20)
+    })]
+
+    #[test]
+    fn fuzz_watch_reruns_affected_tests_after_random_edits(
+        initial in initial_files(),
+        edits in vec(edit(), 1..=8),
+    ) {
+        let project = TestProject::new()?;
+        let mut model = ProjectModel::default();
+        model.apply(&project, &initial)?;
+        let session = WatchSession::spawn(&project)?;
+
+        for (index, edit) in edits.iter().enumerate() {
+            if model.is_no_op(&project, edit) {
+                continue;
+            }
+            let expected = model.apply(&project, std::slice::from_ref(edit))?;
+            prop_assert_eq!(
+                session.run_after_edit()?,
+                Some(expected),
+                "wrong tests ran after edit {}: {:?}",
+                index,
+                edit
+            );
+        }
+    }
 }

@@ -143,12 +143,12 @@ impl ServerSession {
         }
     }
 
-    fn send(&mut self, request: &str) -> io::Result<()> {
+    fn send(&mut self, request: impl AsRef<[u8]>) -> io::Result<()> {
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "server stdin is closed"))?;
-        stdin.write_all(format!("{request}\n").as_bytes())?;
+        stdin.write_all(&[request.as_ref(), b"\n"].concat())?;
         stdin.flush()
     }
 
@@ -281,6 +281,47 @@ fn test_sigterm_reaps_active_worker() -> io::Result<()> {
     let mut session = ServerSession::spawn_for("test", pid_marker_project(true)?)?;
     let worker_pid = session.wait_for_worker_pid()?;
     assert_sigterm_reaps_worker(&mut session, worker_pid)
+}
+
+#[test]
+fn server_answers_messages_it_cannot_use_and_keeps_running() -> io::Result<()> {
+    let mut session = ServerSession::spawn()?;
+    let messages: [(&[u8], serde_json::Value, i64); 6] = [
+        // The ID of broken JSON is unknown.
+        (br#"{"jsonrpc":"2.0","id":1,"met"#, serde_json::Value::Null, -32700),
+        (
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pi\xffng\"}",
+            serde_json::Value::Null,
+            -32700,
+        ),
+        (b"42", serde_json::Value::Null, -32600),
+        (br#"{"jsonrpc":"2.0","id":3,"method":7}"#, 3.into(), -32600),
+        (
+            br#"{"jsonrpc":"2.0","id":4,"method":"run","params":{"run_id":"r","filter":"a and ("}}"#,
+            4.into(),
+            -32602,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":5,"method":"run","params":{"run_id":"r","markers":"or"}}"#,
+            5.into(),
+            -32602,
+        ),
+    ];
+    for (message, id, code) in messages {
+        session.send(message)?;
+        let response = session.read_response();
+        assert_eq!(response["id"], id, "{response}");
+        assert_eq!(response["error"]["code"], code, "{response}");
+    }
+
+    // A rejected run does not hold on to its ID, and a blank line is no message.
+    session.send("")?;
+    session.send(r#"{"jsonrpc":"2.0","id":6,"method":"run","params":{"run_id":"r"}}"#)?;
+    let run = session.read_response();
+    assert_eq!(run["id"], 6, "{run}");
+    assert_eq!(run["result"]["summary"]["passed"], 1, "{run}");
+    assert!(session.close_and_wait()?.success());
+    Ok(())
 }
 
 #[test]

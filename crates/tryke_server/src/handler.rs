@@ -25,14 +25,15 @@ use tryke_types::{RunSummary, TestItem, TestOutcome};
 
 use crate::protocol::{
     CancelParams, CancelResponse, Capabilities, DidChangeParams, DiscoverCompleteParams,
-    ErrorResponse, INVALID_PARAMS, InitializeResponse, METHOD_NOT_FOUND, Notification,
-    NotificationMethod, Request, RequestMethod, Response, RunCompleteParams, RunParams,
-    RunResponse, RunStartParams, TestCompleteParams,
+    ErrorResponse, INVALID_PARAMS, INVALID_REQUEST, InitializeResponse, METHOD_NOT_FOUND,
+    Notification, NotificationMethod, PARSE_ERROR, Request, RequestMethod, Response,
+    RunCompleteParams, RunParams, RunResponse, RunStartParams, TestCompleteParams,
 };
 
 pub(crate) struct RunRequest {
     id: Value,
     params: RunParams,
+    filter: TestFilter,
     active: ActiveRun,
 }
 
@@ -126,6 +127,7 @@ impl RunDispatcher {
             let result = {
                 let execution = execute_run(
                     request.params,
+                    &request.filter,
                     &self.discoverer,
                     &self.outbound_tx,
                     &self.worker_pool,
@@ -292,7 +294,9 @@ where
         });
 
         let mut reader = BufReader::new(reader);
-        let mut line = String::new();
+        // Bytes rather than a `String`: a message that is not valid UTF-8 needs
+        // an error reply, while `read_line` would end the session.
+        let mut line = Vec::new();
         let active_runs = ActiveRuns::default();
 
         let input_closed = loop {
@@ -301,7 +305,7 @@ where
             let read_result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => break false,
-                result = reader.read_line(&mut line) => result,
+                result = reader.read_until(b'\n', &mut line) => result,
                 result = &mut writer_task => {
                     return result.context("outbound writer task failed")?;
                 }
@@ -504,23 +508,19 @@ pub(crate) async fn notify_change(
     .await
 }
 
-fn select_tests(run_params: &RunParams, all_tests: Vec<TestItem>) -> Vec<TestItem> {
-    let mut tests = match &run_params.tests {
+fn select_tests(
+    ids: Option<&[String]>,
+    filter: &TestFilter,
+    all_tests: Vec<TestItem>,
+) -> Vec<TestItem> {
+    let tests = match ids {
         Some(ids) => all_tests
             .into_iter()
             .filter(|test| ids.contains(&test.id()))
             .collect(),
         None => all_tests,
     };
-    let paths = run_params.paths.as_deref().unwrap_or_default();
-    if let Ok(filter) = TestFilter::from_args(
-        paths,
-        run_params.filter.as_deref(),
-        run_params.markers.as_deref(),
-    ) {
-        tests = filter.apply(tests);
-    }
-    tests
+    filter.apply(tests)
 }
 
 /// Forwards results to the client and counts them in `summary`. Returns whether
@@ -570,6 +570,7 @@ async fn stream_results(
 
 async fn execute_run(
     run_params: RunParams,
+    filter: &TestFilter,
     discoverer: &tokio::sync::Mutex<tryke_discovery::Discoverer>,
     outbound_tx: &mpsc::Sender<Bytes>,
     pool: &WorkerPool,
@@ -595,7 +596,7 @@ async fn execute_run(
     let tests = if cancelled {
         Vec::new()
     } else {
-        select_tests(&run_params, all_tests)
+        select_tests(run_params.tests.as_deref(), filter, all_tests)
     };
     let discovery_duration = discovery_start.elapsed();
 
@@ -672,17 +673,40 @@ async fn execute_run(
 
 /// Processes one newline-delimited JSON-RPC request.
 ///
+/// Every message gets a reply, even one that cannot be understood, so that a
+/// client never waits for an answer that will not come. Blank lines are not
+/// messages and are skipped.
+///
 /// # Errors
 /// Returns an error if an outbound message cannot be serialized or queued.
 pub(crate) async fn handle_request(
-    line: &str,
+    line: &[u8],
     discoverer: &Arc<Mutex<tryke_discovery::Discoverer>>,
     outbound_tx: &mpsc::Sender<Bytes>,
     run_tx: &mpsc::Sender<RunRequest>,
     active_runs: &ActiveRuns,
 ) -> anyhow::Result<Option<Bytes>> {
-    let Ok(req) = serde_json::from_str::<Request>(line.trim()) else {
+    if line.trim_ascii().is_empty() {
         return Ok(None);
+    }
+    let message = match serde_json::from_slice::<Value>(line) {
+        Ok(message) => message,
+        Err(error) => {
+            let message = format!("invalid JSON: {error}");
+            return Ok(Some(
+                ErrorResponse::new(None, PARSE_ERROR, message).into_json_line()?,
+            ));
+        }
+    };
+    let id = message.get("id").cloned();
+    let req = match serde_json::from_value::<Request>(message) {
+        Ok(req) => req,
+        Err(error) => {
+            let message = format!("invalid request: {error}");
+            return Ok(Some(
+                ErrorResponse::new(id, INVALID_REQUEST, message).into_json_line()?,
+            ));
+        }
     };
     let id = req.id.clone().unwrap_or(Value::Null);
 
@@ -771,6 +795,14 @@ async fn handle_run(
         Ok(params) => params,
         Err(error) => return invalid(id, format!("invalid params for 'run': {error}")),
     };
+    let filter = match TestFilter::from_args(
+        params.paths.as_deref().unwrap_or_default(),
+        params.filter.as_deref(),
+        params.markers.as_deref(),
+    ) {
+        Ok(filter) => filter,
+        Err(error) => return invalid(id, format!("invalid params for 'run': {error}")),
+    };
     let Some(active) = active_runs.register(&params.run_id) else {
         return invalid(id, format!("run_id already in use: {}", params.run_id));
     };
@@ -778,6 +810,7 @@ async fn handle_run(
         .send(RunRequest {
             id: id.unwrap_or_default(),
             params,
+            filter,
             active,
         })
         .await
@@ -929,7 +962,7 @@ mod tests {
     ) -> anyhow::Result<Option<Bytes>> {
         let (run_tx, mut run_rx) = mpsc::channel(1);
         let response = super::handle_request(
-            line,
+            line.as_bytes(),
             discoverer,
             outbound_tx,
             &run_tx,
@@ -947,6 +980,7 @@ mod tests {
         let _run_guard = run_lock.lock().await;
         let run = execute_run(
             request.params,
+            &request.filter,
             discoverer,
             outbound_tx,
             worker_pool,
@@ -2442,7 +2476,7 @@ mod tests {
         );
 
         let queued = super::handle_request(
-            r#"{"jsonrpc":"2.0","id":1,"method":"run","params":{"run_id":"r1"}}"#,
+            br#"{"jsonrpc":"2.0","id":1,"method":"run","params":{"run_id":"r1"}}"#,
             &disc,
             &outbound_tx,
             &run_tx,

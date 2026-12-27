@@ -6,15 +6,12 @@
 
 use std::{collections::BTreeSet, path::PathBuf};
 
-use proptest::{
-    collection::vec,
-    prelude::*,
-    test_runner::{FileFailurePersistence, RngSeed},
-};
+use proptest::{collection::vec, prelude::*};
 use tryke_discovery::Discoverer;
 use tryke_testing::{
     TestProject,
     edits::{Edit, ProjectModel, edit, initial_files},
+    fuzz_config,
 };
 use tryke_types::TestItem;
 
@@ -54,15 +51,7 @@ fn ids(tests: &[TestItem]) -> BTreeSet<String> {
 }
 
 proptest! {
-    // Environment variables such as `PROPTEST_CASES` override these values.
-    #![proptest_config(ProptestConfig {
-        cases: 256,
-        rng_seed: RngSeed::Fixed(0),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
-            "proptest-regressions",
-        ))),
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(fuzz_config(256))]
 
     #[test]
     fn incremental_discovery_matches_fresh_scan(

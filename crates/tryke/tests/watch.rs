@@ -10,14 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proptest::{
-    collection::vec,
-    prelude::*,
-    test_runner::{FileFailurePersistence, RngSeed},
-};
+use proptest::{collection::vec, prelude::*};
 use tryke_testing::{
     TestProject,
     edits::{Edit, ProjectModel, edit, initial_files},
+    fuzz_config,
 };
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -238,21 +235,14 @@ fn one_save_causes_one_run() -> io::Result<()> {
 }
 
 proptest! {
-    // Environment variables such as `PROPTEST_CASES` override these values.
     #![proptest_config(ProptestConfig {
-        cases: 20,
-        rng_seed: RngSeed::Fixed(0),
         // Every shrink attempt starts a new watch process.
         max_shrink_iters: 40,
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
-            "proptest-regressions",
-        ))),
-        ..ProptestConfig::default()
+        ..fuzz_config(20)
     })]
 
     #[test]
-    #[ignore = "slow: starts a watch process per case; see CONTRIBUTING.md"]
-    fn watch_reruns_affected_tests_after_random_edits(
+    fn fuzz_watch_reruns_affected_tests_after_random_edits(
         initial in initial_files(),
         edits in vec(edit(), 1..=8),
     ) {

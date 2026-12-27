@@ -127,9 +127,58 @@ jobs:
       - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: scripts/verify-editors.sh plugins
 
+  fuzz:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      # New inputs on every run. Rerunning a failed job repeats its inputs.
+      PROPTEST_RNG_SEED: ${{ github.run_number }}
+      TRYKE_PLUGINS_DIR: ${{ github.workspace }}/plugins
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: thejchap/neotest-tryke
+          path: plugins/neotest-tryke
+      - uses: actions/checkout@v7
+        with:
+          repository: thejchap/tryke-vscode
+          path: plugins/tryke-vscode
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # The version neotest-tryke pins.
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: v0.11.3
+      # Cargo checks out the ruff repository, which has paths over 260 characters.
+      - if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - run: npm ci --no-audit --no-fund
+        working-directory: plugins/tryke-vscode
+      - run: uv sync --locked
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: taiki-e/install-action@v2.91.7
+        with:
+          tool: nextest
+      - run: uv run cargo nextest run --profile fuzz --workspace --all-features
+      - if: failure()
+        run: echo "To repeat these inputs, run PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED cargo nextest run --profile fuzz --workspace --all-features"
+        shell: bash
+
   ci:
     if: always()
-    needs: [fmt, clippy, cli-docs, ruff, ty, playground, test, editors]
+    needs: [fmt, clippy, cli-docs, ruff, ty, playground, test, editors, fuzz]
     runs-on: ubuntu-latest
     steps:
       - run: |

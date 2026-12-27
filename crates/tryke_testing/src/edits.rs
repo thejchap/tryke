@@ -56,11 +56,11 @@ impl Import {
     }
 
     /// The files this import may refer to. The first existing file in each
-    /// group wins, which is Tryke's documented order: `name.py`, then
-    /// `name/__init__.py`.
+    /// group wins, in Python's order: a package before a module of the same
+    /// name.
     const fn candidates(self, importer_in_pkg: bool) -> &'static [&'static [&'static str]] {
         match self {
-            Self::Helper => &[&["helper.py", "helper/__init__.py"]],
+            Self::Helper => &[&["helper/__init__.py", "helper.py"]],
             Self::Pkg => &[&["pkg/__init__.py"]],
             Self::CoreFromPkg => &[&["pkg/__init__.py"], &["pkg/core.py"]],
             Self::RelativeCore if importer_in_pkg => &[&["pkg/core.py"]],

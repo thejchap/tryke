@@ -12,8 +12,8 @@ use tokio_util::task::AbortOnDropHandle;
 use tryke_types::{TestItem, TestResult, convert_wire_result};
 
 use crate::protocol::{
-    FinalizeHooksParams, RPCRequest, RPCRequestMethod, RPCResponse, RegisterHooksParams,
-    RunDoctestParams, RunTestParams, RunTestResultWire,
+    DebuggerAddress, FinalizeHooksParams, RPCRequest, RPCRequestMethod, RPCResponse,
+    RegisterHooksParams, RunDoctestParams, RunTestParams, RunTestResultWire,
 };
 
 /// Cap on retained worker-stderr bytes. Beyond this we keep the most recent
@@ -256,6 +256,14 @@ impl WorkerProcess {
         } else {
             Err(anyhow!("Unexpected ping response: {result}"))
         }
+    }
+
+    /// Make the worker accept a debugger. Its next test waits for one to attach.
+    ///
+    /// # Errors
+    /// Returns an error if debugpy is not installed or cannot start.
+    pub async fn start_debugger(&mut self) -> Result<DebuggerAddress> {
+        self.call(RPCRequestMethod::StartDebugger, None).await
     }
 
     /// Snapshot the buffered worker stderr and clear the buffer.

@@ -18,6 +18,11 @@ Supported methods:
 - `finalize_hooks {module}` → `null`
 - `run_test    {module, function, xfail?, groups?}` → tagged outcome dict
 - `run_doctest {module, object_path}` → tagged outcome dict
+- `start_debugger` → `{host, port, pid}`
+
+`start_debugger` makes this worker accept one debugger over TCP. The next
+`run_test` or `run_doctest` then waits for a debugger to attach before it
+imports the test module, so breakpoints in import-time code also work.
 
 The wire format mirrors `crates/tryke_runner/src/protocol.rs`. The
 result TypedDicts live in :mod:`tryke.runner` and are shared with the
@@ -100,18 +105,35 @@ if TYPE_CHECKING:
     from types import FrameType, ModuleType
     from typing import TextIO
 
+    from tryke.debugger import Debugger
     from tryke.hooks import HookExecutor
 
 _log = logging.getLogger("tryke.worker")
 
-type _DispatchResult = TestResult | str | None
+
+class DebuggerAddress(TypedDict):
+    """Where a debugger can attach to this worker."""
+
+    host: str
+    port: int
+    pid: int
+
+
+type _DispatchResult = TestResult | DebuggerAddress | str | None
 
 
 class _InvalidParamsError(Exception):
     """Missing or invalid JSON-RPC method parameter."""
 
 
-_Method = Literal["ping", "register_hooks", "finalize_hooks", "run_test", "run_doctest"]
+_Method = Literal[
+    "ping",
+    "register_hooks",
+    "finalize_hooks",
+    "run_test",
+    "run_doctest",
+    "start_debugger",
+]
 """Tryke RPC methods"""
 
 _JSONRPCErrorCode = Literal[-32700, -32600, -32601, -32602, -32603]
@@ -158,6 +180,7 @@ class Worker:
         # Hook executors cached per module.
         self._executors: dict[str, HookExecutor] = {}
         self._running_test = False
+        self._debugger: Debugger | None = None
         # Set by an interrupt that arrived while no test could receive it.
         self._interrupted = False
 
@@ -174,6 +197,10 @@ class Worker:
         if self._running_test and not any(
             executor.tearing_down for executor in self._executors.values()
         ):
+            # A test paused at a breakpoint would pause again on the next line
+            # it runs, so fixture teardown needs the debugger gone.
+            if self._debugger is not None:
+                self._debugger.detach()
             raise KeyboardInterrupt
         self._interrupted = True
 
@@ -291,7 +318,11 @@ class Worker:
                 return self._finalize_hooks(
                     self._require_str(params, "module", method),
                 )
+            case "start_debugger":
+                return self._start_debugger()
             case "run_test":
+                if self._debugger is not None:
+                    self._debugger.ensure_attached()
                 xfail_raw = params.get("xfail")
                 raw_groups = params.get("groups", [])
                 groups = (
@@ -307,11 +338,21 @@ class Worker:
                     case_label=case_label,
                 )
             case "run_doctest":
+                if self._debugger is not None:
+                    self._debugger.ensure_attached()
                 return self._run_doctest(
                     self._require_str(params, "module", method),
                     str(params.get("object_path", "")),
                 )
         assert_never(method)
+
+    def _start_debugger(self) -> DebuggerAddress:
+        # Slow to import, so only debug runs may pay for it.
+        from tryke.debugger import Debugger  # noqa: PLC0415
+
+        debugger = Debugger()
+        self._debugger = debugger
+        return {"host": debugger.host, "port": debugger.port, "pid": os.getpid()}
 
     def _get_module(self, module_name: str) -> ModuleType:
         if module_name not in self._modules:

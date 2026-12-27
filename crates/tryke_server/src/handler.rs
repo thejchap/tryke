@@ -19,15 +19,17 @@ use tokio::{
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tryke_discovery::SchedulingHistory;
+use tryke_runner::protocol::DebuggerAddress;
 use tryke_runner::{DistMode, ScheduleOptions, WorkerPool, WorkerRun, plan_work_units};
 use tryke_types::filter::TestFilter;
 use tryke_types::{RunSummary, TestItem, TestOutcome};
 
 use crate::protocol::{
-    CancelParams, CancelResponse, Capabilities, DidChangeParams, DiscoverCompleteParams,
-    ErrorResponse, INVALID_PARAMS, INVALID_REQUEST, InitializeResponse, METHOD_NOT_FOUND,
-    Notification, NotificationMethod, PARSE_ERROR, Request, RequestMethod, Response,
-    RunCompleteParams, RunParams, RunResponse, RunStartParams, TestCompleteParams,
+    CancelParams, CancelResponse, Capabilities, DEBUGGER_FAILED, DebugAdapter, DebugReadyParams,
+    DidChangeParams, DiscoverCompleteParams, ErrorResponse, INVALID_PARAMS, INVALID_REQUEST,
+    InitializeResponse, METHOD_NOT_FOUND, Notification, NotificationMethod, PARSE_ERROR, Request,
+    RequestMethod, Response, RunCompleteParams, RunParams, RunResponse, RunStartParams,
+    TestCompleteParams,
 };
 
 pub(crate) struct RunRequest {
@@ -37,18 +39,27 @@ pub(crate) struct RunRequest {
     active: ActiveRun,
 }
 
-/// Cancellation tokens of the queued and running runs, by run ID.
+struct RunState {
+    cancel: CancellationToken,
+    debug: bool,
+}
+
+/// The queued and running runs, by run ID.
 #[derive(Clone, Default)]
-pub(crate) struct ActiveRuns(Arc<std::sync::Mutex<HashMap<String, CancellationToken>>>);
+pub(crate) struct ActiveRuns(Arc<std::sync::Mutex<HashMap<String, RunState>>>);
 
 impl ActiveRuns {
     /// Registers a run, or returns `None` if its ID is already in use.
-    fn register(&self, run_id: &str) -> Option<ActiveRun> {
+    fn register(&self, run_id: &str, debug: bool) -> Option<ActiveRun> {
         let mut runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Entry::Vacant(entry) = runs.entry(run_id.to_owned()) else {
             return None;
         };
-        let cancel = entry.insert(CancellationToken::new()).clone();
+        let cancel = CancellationToken::new();
+        entry.insert(RunState {
+            cancel: cancel.clone(),
+            debug,
+        });
         Some(ActiveRun {
             run_id: run_id.to_owned(),
             cancel,
@@ -59,7 +70,15 @@ impl ActiveRuns {
     /// Requests cancellation and returns whether the run was active.
     fn cancel(&self, run_id: &str) -> bool {
         let runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        runs.get(run_id).map(CancellationToken::cancel).is_some()
+        runs.get(run_id).map(|run| run.cancel.cancel()).is_some()
+    }
+
+    /// Cancels every debug run, because nobody is left to attach or resume.
+    fn cancel_debug_runs(&self) {
+        let runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for run in runs.values().filter(|run| run.debug) {
+            run.cancel.cancel();
+        }
     }
 }
 
@@ -146,17 +165,17 @@ impl RunDispatcher {
             // The client may reuse the run ID once it has the response.
             drop(request.active);
 
-            let run = match result {
-                Ok(run) => run,
+            let response = match result {
+                Ok(RunOutcome::Finished(run)) => Response::new(request.id, run).into_json_line(),
+                Ok(RunOutcome::DebuggerFailed(message)) => {
+                    ErrorResponse::new(Some(request.id), DEBUGGER_FAILED, message).into_json_line()
+                }
                 Err(error) => {
                     dispatch_result = Err(error);
                     break;
                 }
             };
-
-            let response = Response::new(request.id, run)
-                .into_json_line()
-                .context("Failed to serialize run response");
+            let response = response.context("Failed to serialize run response");
 
             let response = match response {
                 Ok(response) => response,
@@ -362,7 +381,10 @@ where
         };
 
         if input_closed {
-            // Closing input ends the session but does not withdraw accepted
+            // A debug run waits for the client's debugger without a time limit,
+            // so without the client it might never end.
+            active_runs.cancel_debug_runs();
+            // Closing input ends the session but does not withdraw other
             // runs. Dropping these senders lets the dispatcher drain its
             // queue; the writer then stops once every sender is gone, after
             // flushing what the remaining runs produced.
@@ -568,6 +590,83 @@ async fn stream_results(
     }
 }
 
+fn count_files(tests: &[TestItem]) -> usize {
+    tests
+        .iter()
+        .filter_map(|test| test.file_path.as_ref())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// How an accepted run ended.
+enum RunOutcome {
+    Finished(RunResponse),
+    /// The debugger could not start, so no tests ran. Holds the reason.
+    DebuggerFailed(String),
+}
+
+/// The workers that a run executes on.
+enum RunWorkers {
+    Shared,
+    Debug(WorkerPool, DebuggerAddress),
+    DebuggerFailed(String),
+    Cancelled,
+}
+
+async fn prepare_workers(
+    pool: &WorkerPool,
+    debug: bool,
+    cancel: &CancellationToken,
+) -> anyhow::Result<RunWorkers> {
+    if debug {
+        // The debugged process is new, so the shared workers can stay as they
+        // are until the next normal run restarts them.
+        let spawned = cancel.run_until_cancelled(pool.spawn_debug()).await;
+        return Ok(match spawned {
+            Some(Ok((debug_pool, address))) => RunWorkers::Debug(debug_pool, address),
+            Some(Err(error)) => {
+                RunWorkers::DebuggerFailed(format!("Failed to start the debugger: {error:#}"))
+            }
+            None => RunWorkers::Cancelled,
+        });
+    }
+    // Every server run must execute against current source. A worker that
+    // cannot be restarted is still holding the previous interpreter, so fail
+    // the run rather than reporting stale results as fresh ones.
+    let Some(restarted) = cancel.run_until_cancelled(pool.restart_workers()).await else {
+        return Ok(RunWorkers::Cancelled);
+    };
+    restarted.context("Failed to restart workers before run")?;
+    Ok(RunWorkers::Shared)
+}
+
+/// The run already has its results, so a failed cleanup must not change them.
+async fn stop_debug_pool(debug_pool: WorkerPool) {
+    if let Err(error) = debug_pool.shutdown().await {
+        log::warn!("Failed to stop the debug worker: {error:#}");
+    }
+}
+
+async fn send_debug_ready(
+    outbound_tx: &mpsc::Sender<Bytes>,
+    run_id: &str,
+    address: DebuggerAddress,
+) -> Result<(), NotificationError> {
+    let DebuggerAddress { host, port, pid } = address;
+    send_notification(
+        outbound_tx,
+        NotificationMethod::DebugReady,
+        DebugReadyParams {
+            run_id: run_id.to_owned(),
+            adapter: DebugAdapter::Debugpy,
+            host,
+            port,
+            pid,
+        },
+    )
+    .await
+}
+
 async fn execute_run(
     run_params: RunParams,
     filter: &TestFilter,
@@ -576,16 +675,18 @@ async fn execute_run(
     pool: &WorkerPool,
     history: &mut SchedulingHistory,
     cancel: &CancellationToken,
-) -> anyhow::Result<RunResponse> {
+) -> anyhow::Result<RunOutcome> {
     let run_id = run_params.run_id.clone();
-    // Every server run must execute against current source. A worker that
-    // cannot be restarted is still holding the previous interpreter, so fail
-    // the run rather than reporting stale results as fresh ones.
-    let restarted = cancel.run_until_cancelled(pool.restart_workers()).await;
-    let mut cancelled = restarted.is_none();
-    restarted
-        .unwrap_or(Ok(()))
-        .context("Failed to restart workers before run")?;
+    let mut cancelled = false;
+    let (debug_pool, debugger) = match prepare_workers(pool, run_params.debug, cancel).await? {
+        RunWorkers::Shared => (None, None),
+        RunWorkers::Debug(debug_pool, address) => (Some(debug_pool), Some(address)),
+        RunWorkers::DebuggerFailed(message) => return Ok(RunOutcome::DebuggerFailed(message)),
+        RunWorkers::Cancelled => {
+            cancelled = true;
+            (None, None)
+        }
+    };
     let discovery_start = Instant::now();
     let (all_tests, hooks) = {
         let guard = discoverer.lock().await;
@@ -600,11 +701,7 @@ async fn execute_run(
     };
     let discovery_duration = discovery_start.elapsed();
 
-    let file_count = tests
-        .iter()
-        .filter_map(|t| t.file_path.as_ref())
-        .collect::<HashSet<_>>()
-        .len();
+    let file_count = count_files(&tests);
 
     let start_time = chrono::Local::now().format("%H:%M:%S").to_string();
 
@@ -617,6 +714,13 @@ async fn execute_run(
         },
     )
     .await?;
+
+    // Nothing waits for a debugger when there is nothing to run.
+    if let Some(address) = debugger
+        && !tests.is_empty()
+    {
+        send_debug_ready(outbound_tx, &run_id, address).await?;
+    }
 
     let test_start = Instant::now();
     // Server uses test-level distribution by default.
@@ -632,7 +736,17 @@ async fn execute_run(
     for warning in &partition.warnings {
         log::warn!("{}", warning.message);
     }
-    let mut stream = pool.submit(partition.units)?;
+    // Time spent at a breakpoint would distort later schedules.
+    let mut debug_history = SchedulingHistory::default();
+    let history = if run_params.debug {
+        &mut debug_history
+    } else {
+        history
+    };
+    let mut stream = debug_pool
+        .as_ref()
+        .unwrap_or(pool)
+        .submit(partition.units)?;
     let mut summary = RunSummary::default();
     cancelled |= stream_results(
         &mut stream,
@@ -643,6 +757,9 @@ async fn execute_run(
         &mut summary,
     )
     .await?;
+    if let Some(debug_pool) = debug_pool {
+        stop_debug_pool(debug_pool).await;
+    }
 
     let test_duration = test_start.elapsed();
     let summary = RunSummary {
@@ -664,11 +781,11 @@ async fn execute_run(
     )
     .await?;
 
-    Ok(RunResponse {
+    Ok(RunOutcome::Finished(RunResponse {
         run_id,
         summary,
         cancelled,
-    })
+    }))
 }
 
 /// Processes one newline-delimited JSON-RPC request.
@@ -715,7 +832,10 @@ pub(crate) async fn handle_request(
             id,
             InitializeResponse {
                 version: env!("CARGO_PKG_VERSION"),
-                capabilities: Capabilities { cancel: true },
+                capabilities: Capabilities {
+                    cancel: true,
+                    debug: true,
+                },
             },
         )
         .into_json_line()?,
@@ -803,7 +923,7 @@ async fn handle_run(
         Ok(filter) => filter,
         Err(error) => return invalid(id, format!("invalid params for 'run': {error}")),
     };
-    let Some(active) = active_runs.register(&params.run_id) else {
+    let Some(active) = active_runs.register(&params.run_id, params.debug) else {
         return invalid(id, format!("run_id already in use: {}", params.run_id));
     };
     run_tx
@@ -988,6 +1108,9 @@ mod tests {
             &request.active.cancel,
         )
         .await?;
+        let RunOutcome::Finished(run) = run else {
+            anyhow::bail!("the debugger failed to start");
+        };
         Ok(Some(Response::new(request.id, run).into_json_line()?))
     }
 

@@ -44,6 +44,7 @@ impl From<String> for RequestMethod {
 pub enum NotificationMethod {
     DiscoverComplete,
     RunStart,
+    DebugReady,
     TestComplete,
     RunComplete,
 }
@@ -53,6 +54,7 @@ impl fmt::Display for NotificationMethod {
         match self {
             Self::DiscoverComplete => f.write_str("discover_complete"),
             Self::RunStart => f.write_str("run_start"),
+            Self::DebugReady => f.write_str("debug_ready"),
             Self::TestComplete => f.write_str("test_complete"),
             Self::RunComplete => f.write_str("run_complete"),
         }
@@ -71,6 +73,9 @@ pub struct RunParams {
     pub paths: Option<Vec<String>>,
     pub markers: Option<String>,
     pub run_id: String,
+    /// Runs the tests one at a time in a process that a debugger attaches to.
+    #[serde(default)]
+    pub debug: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +101,7 @@ pub struct InitializeResponse {
 #[derive(Debug, Serialize)]
 pub struct Capabilities {
     pub cancel: bool,
+    pub debug: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -178,6 +184,23 @@ pub struct RunStartParams {
     pub tests: Vec<TestItem>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugAdapter {
+    Debugpy,
+}
+
+/// Tells the client to attach a debugger. No test starts until it does.
+#[derive(Debug, Serialize)]
+pub struct DebugReadyParams {
+    pub run_id: String,
+    pub adapter: DebugAdapter,
+    pub host: String,
+    pub port: u16,
+    /// The process that runs the tests.
+    pub pid: u32,
+}
+
 #[derive(Debug, Serialize)]
 pub struct TestCompleteParams {
     pub run_id: String,
@@ -203,6 +226,8 @@ pub const PARSE_ERROR: i32 = -32700;
 pub const INVALID_REQUEST: i32 = -32600;
 pub const METHOD_NOT_FOUND: i32 = -32601;
 pub const INVALID_PARAMS: i32 = -32602;
+/// The debugger of a `debug` run could not start, so no tests ran.
+pub const DEBUGGER_FAILED: i32 = -32000;
 
 #[cfg(test)]
 mod tests {
@@ -307,6 +332,28 @@ mod tests {
         let json = r#"{"tests":null,"run_id":"abc-123"}"#;
         let params: RunParams = serde_json::from_str(json).unwrap();
         assert_eq!(params.run_id, "abc-123");
+        assert!(!params.debug, "runs are not debugged unless asked");
+    }
+
+    #[test]
+    fn debug_ready_params_serialize_adapter_name() {
+        let params = DebugReadyParams {
+            run_id: "r1".to_string(),
+            adapter: DebugAdapter::Debugpy,
+            host: "127.0.0.1".to_string(),
+            port: 5678,
+            pid: 42,
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            serde_json::json!({
+                "run_id": "r1",
+                "adapter": "debugpy",
+                "host": "127.0.0.1",
+                "port": 5678,
+                "pid": 42,
+            })
+        );
     }
 
     #[test]

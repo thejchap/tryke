@@ -53,12 +53,12 @@ pub fn build_change_set_ignore(root: &Path, excludes: &[String]) -> Gitignore {
 /// The walk starts at `root` because a walk always enters the folder it starts
 /// at, even one that a full scan skips for being hidden. One walk covers all
 /// folders, so that adding many together stays fast.
+///
+/// `ignore` comes from `build_change_set_ignore`. It can re-include a file
+/// inside an excluded folder, so whole folders are skipped only when no pattern
+/// does that.
 #[must_use]
-pub fn files_in_folders(
-    root: &Path,
-    folders: Vec<PathBuf>,
-    is_skipped: impl Fn(&Path) -> bool + Send + Sync + 'static,
-) -> Vec<PathBuf> {
+pub fn files_in_folders(root: &Path, folders: Vec<PathBuf>, ignore: &Gitignore) -> Vec<PathBuf> {
     if folders.is_empty() {
         return Vec::new();
     }
@@ -67,12 +67,19 @@ pub fn files_in_folders(
         .iter()
         .flat_map(|folder| folder.ancestors().map(Path::to_path_buf))
         .collect();
+    let ignore = ignore.clone();
+    let has_reincludes = ignore.num_whitelists() > 0;
     WalkBuilder::new(root)
         .filter_entry(move |entry| {
             let path = entry.path();
             let is_wanted =
                 parents.contains(path) || path.ancestors().any(|path| folders.contains(path));
-            is_wanted && !is_skipped(path)
+            let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+            is_wanted
+                && ((is_folder && has_reincludes)
+                    || !ignore
+                        .matched_path_or_any_parents(path, is_folder)
+                        .is_ignore())
         })
         .build()
         .filter_map(Result::ok)
@@ -260,24 +267,38 @@ mod tests {
     #[test]
     fn files_in_folders_lists_nested_files_and_skips_ignored_folders() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let package = directory.path().join("package");
+        let root = directory.path().canonicalize().expect("canonicalize");
+        let package = root.join("package");
         let module = package.join("nested/module.py");
         let ignored = package.join("ignored/skipped.py");
-        let hidden = directory.path().join(".hidden");
-        let sibling = directory.path().join("sibling.py");
-        for file in [&module, &ignored, &hidden.join("skipped.py"), &sibling] {
+        let hidden = root.join(".hidden");
+        let sibling = root.join("sibling.py");
+        let kept = package.join("ignored/kept.py");
+        for file in [
+            &module,
+            &ignored,
+            &kept,
+            &hidden.join("skipped.py"),
+            &sibling,
+        ] {
             fs::create_dir_all(file.parent().expect("parent")).expect("create folder");
             fs::write(file, "").expect("write");
         }
 
-        let list = |folder: &Path| {
-            files_in_folders(directory.path(), vec![folder.to_path_buf()], |path| {
-                path.ends_with("ignored")
-            })
+        let list = |folder: &Path, excludes: &[&str]| {
+            let excludes: Vec<String> = excludes.iter().map(ToString::to_string).collect();
+            let ignore = build_change_set_ignore(&root, &excludes);
+            let mut files = files_in_folders(&root, vec![folder.to_path_buf()], &ignore);
+            files.sort();
+            files
         };
 
-        assert_eq!(list(&package), [module]);
-        assert!(list(&hidden).is_empty());
+        assert_eq!(
+            list(&package, &["ignored", "!package/ignored/kept.py"]),
+            [kept, module.clone()]
+        );
+        assert_eq!(list(&package, &["ignored"]), [module]);
+        assert!(list(&hidden, &[]).is_empty());
     }
 
     #[test]

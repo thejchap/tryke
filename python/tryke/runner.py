@@ -320,11 +320,17 @@ def build_executor_from_hooks(
     return executor
 
 
-def run_doctest(mod: object, object_path: str) -> TestResult:
+def run_doctest(
+    mod: object,
+    object_path: str,
+    *,
+    capture: bool = True,
+) -> TestResult:
     """Execute the doctest(s) for *object_path* on *mod*.
 
     Walks ``object_path`` off *mod* (e.g. ``"Foo.bar"``), finds all
-    contained DocTests, and runs them with stdout/stderr captured.
+    contained DocTests, and runs them with stdout/stderr captured
+    unless *capture* is false.
     Returns a failed result if any examples failed, otherwise passed.
     """
     try:
@@ -352,8 +358,8 @@ def run_doctest(mod: object, object_path: str) -> TestResult:
 
     start = time.monotonic()
     with (
-        contextlib.redirect_stdout(stdout_buf),
-        contextlib.redirect_stderr(stderr_buf),
+        contextlib.redirect_stdout(stdout_buf if capture else sys.stdout),
+        contextlib.redirect_stderr(stderr_buf if capture else sys.stderr),
     ):
         for dt in tests:
             runner.run(dt, out=output_buf.write, clear_globs=False)
@@ -379,13 +385,14 @@ def soft_assertion_context() -> Generator[SoftContext, None, None]:
         _set_soft_context(None)
 
 
-def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0915
+def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915
     fn: _FixtureFn,
     *,
     executor: HookExecutor,
     xfail: str | None = None,
     groups: list[str] | None = None,
     case_label: str | None = None,
+    capture: bool = True,
 ) -> TestResult:
     """Execute a single test function and return a typed result dict.
 
@@ -403,6 +410,9 @@ def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0915
         Scope chain for fixture scoping (e.g. ``["describe", "sub"]``).
     case_label:
         Label of the parametrized case to run (from ``@test.cases``).
+    capture:
+        Whether to collect stdout/stderr into the result. When false, output
+        goes straight to the current ``sys.stdout`` and ``sys.stderr``.
     """
     case_args: tuple[object, ...] = ()
     case_kwargs: CaseArgs | None = None
@@ -464,8 +474,8 @@ def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0915
     with soft_assertion_context() as ctx:
         try:
             with (
-                contextlib.redirect_stdout(stdout_buf),
-                contextlib.redirect_stderr(stderr_buf),
+                contextlib.redirect_stdout(stdout_buf if capture else sys.stdout),
+                contextlib.redirect_stderr(stderr_buf if capture else sys.stderr),
             ):
                 executor.run_test(
                     fn,

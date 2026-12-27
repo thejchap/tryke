@@ -2151,6 +2151,7 @@ dependencies = [
  "env_logger",
  "insta",
  "log",
+ "nix",
  "proptest",
  "serde",
  "serde_json",

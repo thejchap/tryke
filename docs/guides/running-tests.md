@@ -63,6 +63,36 @@ Stop after N failures with `--maxfail`:
 tryke test --maxfail 3
 ```
 
+## Debugging with pdb
+
+Put `breakpoint()` in a test, a fixture, or the code under test, and run with `--pdb`:
+
+```bash
+tryke test tests/test_math.py --pdb
+```
+
+```text
+> /path/to/project/tests/test_math.py(7)total()
+-> breakpoint()
+(Pdb) p price
+3
+(Pdb) c
+```
+
+The usual [pdb commands](https://docs.python.org/3/library/pdb.html#debugger-commands) work, and `c` continues the run. `pdb.set_trace()` and debuggers selected with `PYTHONBREAKPOINT` work too.
+
+With `--pdb`:
+
+- All tests run in one worker, whatever `--workers` says.
+- Output from tests appears as it is written. It is not captured, so reporters do not include it.
+- Quitting the debugger with `q` fails the current test and continues with the next one. Add `-x` to stop there instead.
+- Ctrl-C ends the whole run, even at the prompt.
+- Tryke needs a terminal, so the flag is an error in CI. It cannot be combined with `--watch`.
+
+Without `--pdb`, a test that reaches `breakpoint()` hangs, because the prompt has no terminal to use.
+
+Unlike pytest's `--pdb`, Tryke's does not open the debugger when a test fails.
+
 ## Parallel execution
 
 Tryke runs tests in parallel by default. The worker count defaults to `min(test_count, cpu_count)`. Override with `-j` / `--workers`:

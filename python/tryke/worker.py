@@ -53,6 +53,13 @@ To cancel a run, the runner sends SIGINT and closes stdin. The interrupt
 raises `KeyboardInterrupt` in the running test, and the worker tears down
 every live fixture before it exits. The runner kills a worker that takes too
 long. Windows has no such signal, so there the runner kills it at once.
+
+## Interactive mode
+
+`tryke test --pdb` passes `--pdb` to the worker. The worker then moves the
+JSON-RPC channel to private file descriptors, makes stdin, stdout, and stderr
+the user's terminal, and stops capturing output. `breakpoint()`,
+`pdb.set_trace()`, `input()`, and other debuggers need no further support.
 """
 
 from __future__ import annotations
@@ -104,6 +111,8 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger("tryke.worker")
 
+_PDB_FLAG = "--pdb"
+
 type _DispatchResult = TestResult | str | None
 
 
@@ -149,9 +158,13 @@ class Worker:
         self,
         input_stream: TextIO,
         output_stream: TextIO,
+        *,
+        interactive: bool = False,
     ) -> None:
         self._input = input_stream
         self._output = output_stream
+        # The standard streams are the user's terminal, so leave them alone.
+        self._interactive = interactive
         self._modules: dict[str, ModuleType] = {}
         # Hook metadata registered per module by the runner (from JSON-RPC).
         self._hook_metadata: dict[str, list[HookInfo]] = {}
@@ -218,6 +231,19 @@ class Worker:
                     return
                 try:
                     result = self._dispatch(method, params)
+                except SystemExit as exc:
+                    # Since Python 3.14, quitting pdb exits the interpreter.
+                    # Fail the test instead, as older versions do.
+                    if not (self._interactive and self._running_test):
+                        raise
+                    result = failed(
+                        0,
+                        f"{type(exc).__name__}: {exc}",
+                        traceback.format_exc(),
+                        [],
+                        "",
+                        "",
+                    )
                 finally:
                     self._running_test = False
                 self._write(
@@ -314,6 +340,8 @@ class Worker:
         assert_never(method)
 
     def _get_module(self, module_name: str) -> ModuleType:
+        if self._interactive and module_name not in self._modules:
+            self._modules[module_name] = importlib.import_module(module_name)
         if module_name not in self._modules:
             # Redirect both sys.stdout (Python-level) and fd 1 (C-level)
             # during import so that libraries which write to the real stdout
@@ -425,6 +453,7 @@ class Worker:
             xfail=xfail,
             groups=groups,
             case_label=case_label,
+            capture=not self._interactive,
         )
 
     def _run_doctest(
@@ -443,7 +472,34 @@ class Worker:
                 "",
                 "",
             )
-        return run_doctest(mod, object_path)
+        return run_doctest(mod, object_path, capture=not self._interactive)
+
+
+def _claim_terminal() -> tuple[TextIO, TextIO]:
+    """Make the terminal this process's stdio and return the RPC streams.
+
+    Replacing the file descriptors, and not only ``sys.stdin`` and
+    ``sys.stdout``, is what lets ``input()`` use readline, so the pdb prompt
+    gets line editing and history.
+    """
+    rpc_input = open(os.dup(0), encoding="utf-8")  # noqa: PTH123, SIM115
+    rpc_output = open(os.dup(1), "w", encoding="utf-8")  # noqa: PTH123, SIM115
+    if sys.platform == "win32":
+        input_name, output_name = "CONIN$", "CONOUT$"
+    else:
+        input_name = output_name = "/dev/tty"
+    for name, targets in ((input_name, (0,)), (output_name, (1, 2))):
+        terminal = os.open(name, os.O_RDWR)
+        for target in targets:
+            os.dup2(terminal, target)
+        os.close(terminal)
+    # The original streams were set up for pipes, so they buffer whole blocks.
+    sys.stdin = open(0, closefd=False)  # noqa: SIM115
+    sys.stdout = open(1, "w", buffering=1, closefd=False)  # noqa: SIM115
+    sys.stderr = open(  # noqa: SIM115
+        2, "w", buffering=1, errors="backslashreplace", closefd=False
+    )
+    return rpc_input, rpc_output
 
 
 def _configure_logging_from_env() -> None:
@@ -477,9 +533,16 @@ def _configure_logging_from_env() -> None:
 
 
 def main() -> None:
+    interactive = _PDB_FLAG in sys.argv
+    if interactive:
+        # Code under test may parse `sys.argv`.
+        sys.argv.remove(_PDB_FLAG)
+        rpc_input, rpc_output = _claim_terminal()
+    else:
+        rpc_input, rpc_output = sys.stdin, sys.stdout
     _configure_logging_from_env()
     _log.debug("Worker main: starting (pid=%d)", os.getpid())
-    worker = Worker(sys.stdin, sys.stdout)
+    worker = Worker(rpc_input, rpc_output, interactive=interactive)
     if sys.platform != "win32":
         signal.signal(signal.SIGINT, worker.on_interrupt)
     worker.run()

@@ -370,6 +370,14 @@ tryke test [OPTIONS] [PATHS]...
 
   Requires `--watch`.
 
+- `--pdb`
+
+  Debug tests in the terminal with `breakpoint()`.
+
+  Runs every test in one worker that owns the terminal, so `breakpoint()` and `pdb.set_trace()` open a usable prompt. Test output is shown as it is written instead of being captured, and `--workers` is ignored. Requires a terminal.
+
+  Unlike pytest's flag of the same name, this does not open the debugger when a test fails.
+
 - `--python` `<PYTHON>`
 
   Path to the Python interpreter or environment used to spawn workers.

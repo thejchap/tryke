@@ -119,19 +119,14 @@ pub struct WorkerPoolOptions<'a> {
     pub python_path: Option<&'a [PathBuf]>,
     pub log_level: LevelFilter,
     pub warm: bool,
+    /// Give the user's terminal to the worker, for debugging. There is only
+    /// one terminal, so this limits the pool to one worker.
+    pub pdb: bool,
 }
 
 impl WorkerPool {
     pub async fn spawn(project: &Project, options: WorkerPoolOptions<'_>) -> Self {
-        Self::spawn_from_parts(
-            options.size,
-            project.python(),
-            project.root(),
-            options.python_path,
-            options.log_level,
-            options.warm,
-        )
-        .await
+        Self::spawn_with_options(project.python(), project.root(), options).await
     }
 
     pub async fn spawn_from_parts(
@@ -142,7 +137,33 @@ impl WorkerPool {
         log_level: LevelFilter,
         warm: bool,
     ) -> Self {
-        let size = size.max(1);
+        Self::spawn_with_options(
+            python_bin,
+            root,
+            WorkerPoolOptions {
+                size,
+                python_path,
+                log_level,
+                warm,
+                pdb: false,
+            },
+        )
+        .await
+    }
+
+    async fn spawn_with_options(
+        python_bin: &str,
+        root: &Path,
+        options: WorkerPoolOptions<'_>,
+    ) -> Self {
+        let WorkerPoolOptions {
+            size,
+            python_path,
+            log_level,
+            warm,
+            pdb,
+        } = options;
+        let size = if pdb { 1 } else { size.max(1) };
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let python_bin = python_bin.to_owned();
         let python_path = python_path.map_or_else(
@@ -173,6 +194,7 @@ impl WorkerPool {
                 python_path.clone(),
                 root.clone(),
                 log_level,
+                pdb,
             );
 
             workers.spawn(worker.run(work_rx, ctrl_rx, shutdown));

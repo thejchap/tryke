@@ -23,6 +23,7 @@ pub(crate) struct Worker {
     python_path: Vec<PathBuf>,
     root: PathBuf,
     log_level: LevelFilter,
+    pdb: bool,
     process: Option<WorkerProcess>,
     /// Most recent spawn or hook-replay failure, captured so
     /// `run_single_test` can surface the real reason (and any worker
@@ -70,12 +71,14 @@ impl Worker {
         python_path: Vec<PathBuf>,
         root: PathBuf,
         log_level: LevelFilter,
+        pdb: bool,
     ) -> Self {
         Self {
             python_bin,
             python_path,
             root,
             log_level,
+            pdb,
             process: None,
             last_failure: None,
         }
@@ -87,7 +90,14 @@ impl Worker {
             .iter()
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
-        WorkerProcess::spawn(&self.python_bin, &path_refs, &self.root, self.log_level).await
+        WorkerProcess::spawn(
+            &self.python_bin,
+            &path_refs,
+            &self.root,
+            self.log_level,
+            self.pdb,
+        )
+        .await
     }
 
     /// Ensure a Python process is live, replaying only the active unit's hook
@@ -472,6 +482,7 @@ while not (root / 'worker-release').exists() and time.monotonic() < deadline:
             ],
             project.root().to_path_buf(),
             LevelFilter::Off,
+            false,
         )
     }
 

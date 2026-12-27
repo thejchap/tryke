@@ -144,8 +144,17 @@ fn damage() -> impl Strategy<Value = Damage> {
 /// A run's results, each with a name of its own.
 fn run() -> impl Strategy<Value = Vec<(TestResult, Damage)>> {
     vec((result(), damage()), 1..=5).prop_map(|mut run| {
-        for (index, (result, _)) in run.iter_mut().enumerate() {
+        for (index, (result, damage)) in run.iter_mut().enumerate() {
             result.test.name = format!("t{index}");
+            // Nulling a field the result lacks leaves it intact, so it must
+            // still be shown.
+            if let Damage::NullField(field) = damage
+                && let Some(field) = field.strip_prefix("/result")
+                && serde_json::to_value(&*result)
+                    .is_ok_and(|result| result.pointer(field).is_none_or(Value::is_null))
+            {
+                *damage = Damage::None;
+            }
         }
         run
     })

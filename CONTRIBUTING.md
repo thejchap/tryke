@@ -53,7 +53,7 @@ macos and windows.
 
 | target | test | what must hold |
 | --- | --- | --- |
-| discovery | `tryke_discovery/tests/fuzz_edits.rs` | after random edits, the right tests are selected and nothing differs from a fresh scan |
+| discovery | `tryke_discovery/tests/fuzz_edits.rs` | after random edits and folder moves, the right tests are selected and nothing differs from a fresh scan |
 | watch mode | `tryke/tests/watch.rs` | a real `tryke test --watch` reruns the right tests |
 | server | `tryke/tests/fuzz_server.rs` | every message gets one reply, and the server stays up |
 | scheduling | `tryke_runner/tests/fuzz_schedule.rs` | each test is planned once, and tests sharing a fixture stay together |

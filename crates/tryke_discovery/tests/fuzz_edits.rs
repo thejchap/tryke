@@ -81,7 +81,8 @@ proptest! {
                     let expected = model.apply(&project, edits)?;
                     let paths: Vec<PathBuf> = edits
                         .iter()
-                        .map(|edit| project.root().join(edit.path()))
+                        .flat_map(Edit::paths)
+                        .map(|path| project.root().join(path))
                         .collect();
                     let impact = incremental.apply_changes(&paths);
                     prop_assert_eq!(

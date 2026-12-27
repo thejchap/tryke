@@ -13,7 +13,7 @@ use std::{
 use proptest::{collection::vec, prelude::*};
 use tryke_testing::{
     TestProject,
-    edits::{Edit, ProjectModel, edit, initial_files},
+    edits::{ProjectModel, edit, initial_files},
     fuzz_config,
 };
 
@@ -70,11 +70,16 @@ impl WatchSession {
         Ok(session)
     }
 
-    /// IDs of the tests that ran because of the edit just made.
+    /// IDs of the tests that ran because of the edit just made. Moving a folder
+    /// can arrive as several events, and so cause several runs.
     fn run_after_edit(&self) -> io::Result<Option<BTreeSet<String>>> {
-        let finished = self.next_run(RUN_TIMEOUT)?;
-        self.settle()?;
-        Ok(finished)
+        let Some(mut finished) = self.next_run(RUN_TIMEOUT)? else {
+            return Ok(None);
+        };
+        while let Some(more) = self.next_run(Duration::from_millis(500))? {
+            finished.extend(more);
+        }
+        Ok(Some(finished))
     }
 
     /// Discard runs until none arrives for a while. One save can arrive as
@@ -252,8 +257,7 @@ proptest! {
         let session = WatchSession::spawn(&project)?;
 
         for (index, edit) in edits.iter().enumerate() {
-            // Deleting a file that does not exist produces no file event.
-            if matches!(edit, Edit::Delete(path) if !model.contains(path)) {
+            if model.is_no_op(&project, edit) {
                 continue;
             }
             let expected = model.apply(&project, std::slice::from_ref(edit))?;

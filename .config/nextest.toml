@@ -1,5 +1,12 @@
 [profile.default]
+# Fuzz tests have their own profile and CI check.
+default-filter = "not (binary(/^fuzz_/) | test(/^fuzz_/))"
 # Warn on tests slower than 30s. No terminate-after — that masks flakes.
 slow-timeout = { period = "30s" }
 # Concurrent process teardown on macOS can exceed nextest's 100ms default.
 leak-timeout = "500ms"
+
+[profile.fuzz]
+default-filter = "binary(/^fuzz_/) | test(/^fuzz_/)"
+# One failing target must not hide the others.
+fail-fast = false

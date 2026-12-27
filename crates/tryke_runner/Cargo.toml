@@ -26,6 +26,7 @@ tryke_types = { workspace = true }
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = "3"
 tryke_testing = { workspace = true }
 

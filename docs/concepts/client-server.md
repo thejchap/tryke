@@ -38,6 +38,17 @@ The server speaks JSON-RPC 2.0 over stdin/stdout with newline-delimited messages
 | `run` | Execute tests with optional filters, streams results |
 | `cancel` | Stop one queued or running run by `run_id` |
 
+### Errors
+
+Every message gets a reply, and none of these stop the server:
+
+| Code | Meaning |
+|------|---------|
+| `-32700` | The message is not valid JSON or not valid UTF-8. The reply's `id` is `null` |
+| `-32600` | The message is JSON but not a request |
+| `-32601` | The method does not exist |
+| `-32602` | The parameters are invalid, such as a `run` with a `filter` that cannot be parsed. No tests run |
+
 ### Capabilities
 
 `initialize` is optional and can be sent at any time. Use it to check for features that older servers lack:

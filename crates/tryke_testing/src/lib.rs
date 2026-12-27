@@ -5,11 +5,14 @@
 //! layout and Windows-vs-Unix fallback are easy to get wrong in only one
 //! place).
 
+pub mod edits;
+
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
 };
 
+use proptest::test_runner::{Config, FileFailurePersistence, RngSeed};
 use tryke_config::Project;
 
 /// A temporary on-disk Tryke project owned by a test.
@@ -137,6 +140,22 @@ impl TestProject {
         }
 
         Ok(path)
+    }
+}
+
+/// Settings shared by the fuzz tests.
+///
+/// Runs repeat the same inputs unless `PROPTEST_RNG_SEED` is set. Environment
+/// variables such as `PROPTEST_CASES` override the values here.
+#[must_use]
+pub fn fuzz_config(cases: u32) -> Config {
+    Config {
+        cases,
+        rng_seed: RngSeed::Fixed(0),
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..Config::default()
     }
 }
 

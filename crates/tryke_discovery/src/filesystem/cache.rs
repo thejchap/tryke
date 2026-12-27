@@ -30,7 +30,9 @@ use super::{db::DiscoveredFile, history::SCHEDULING_CACHE_FILE_NAME, history::Sc
 /// v3: absolute-import resolution now walks configured `src` roots,
 /// so cached `import_candidates` from v2 (always keyed to project
 /// root) would miss resolutions under secondary roots like `python/`.
-const CACHE_VERSION: u32 = 3;
+/// v4: `import_candidates` list a package before a module of the same
+/// name, so v3 entries would keep resolving to the module.
+const CACHE_VERSION: u32 = 4;
 
 /// Name of the cache file within its directory. The stem is also reused
 /// (with a `.tmp` extension) for the atomic write in `save`.

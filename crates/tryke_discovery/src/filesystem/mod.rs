@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
@@ -45,6 +46,39 @@ pub fn build_change_set_ignore(root: &Path, excludes: &[String]) -> Gitignore {
         let _ = builder.add_line(None, exclude);
     }
     builder.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+/// Returns every file under `folders` that a full discovery scan would consider.
+///
+/// The walk starts at `root` because a walk always enters the folder it starts
+/// at, even one that a full scan skips for being hidden. One walk covers all
+/// folders, so that adding many together stays fast.
+#[must_use]
+pub fn files_in_folders(
+    root: &Path,
+    folders: Vec<PathBuf>,
+    is_skipped: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> Vec<PathBuf> {
+    if folders.is_empty() {
+        return Vec::new();
+    }
+    let folders: HashSet<PathBuf> = folders.into_iter().collect();
+    let parents: HashSet<PathBuf> = folders
+        .iter()
+        .flat_map(|folder| folder.ancestors().map(Path::to_path_buf))
+        .collect();
+    WalkBuilder::new(root)
+        .filter_entry(move |entry| {
+            let path = entry.path();
+            let is_wanted =
+                parents.contains(path) || path.ancestors().any(|path| folders.contains(path));
+            is_wanted && !is_skipped(path)
+        })
+        .build()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+        .map(ignore::DirEntry::into_path)
+        .collect()
 }
 
 pub(crate) fn collect_python_files(root: &Path, excludes: &[String]) -> Vec<PathBuf> {
@@ -221,6 +255,29 @@ mod tests {
         files.sort();
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("a.py"));
+    }
+
+    #[test]
+    fn files_in_folders_lists_nested_files_and_skips_ignored_folders() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let package = directory.path().join("package");
+        let module = package.join("nested/module.py");
+        let ignored = package.join("ignored/skipped.py");
+        let hidden = directory.path().join(".hidden");
+        let sibling = directory.path().join("sibling.py");
+        for file in [&module, &ignored, &hidden.join("skipped.py"), &sibling] {
+            fs::create_dir_all(file.parent().expect("parent")).expect("create folder");
+            fs::write(file, "").expect("write");
+        }
+
+        let list = |folder: &Path| {
+            files_in_folders(directory.path(), vec![folder.to_path_buf()], |path| {
+                path.ends_with("ignored")
+            })
+        };
+
+        assert_eq!(list(&package), [module]);
+        assert!(list(&hidden).is_empty());
     }
 
     #[test]

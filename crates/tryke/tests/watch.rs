@@ -186,6 +186,57 @@ fn moving_a_folder_away_reruns_tests_that_import_from_it() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn moving_a_folder_in_runs_the_tests_inside_it() -> io::Result<()> {
+    let source = "from tryke import test\n\n@test\ndef moved():\n    pass\n";
+    let project = TestProject::with_files([("test_a.py", source)])?;
+    let outside = TestProject::with_files([("pkg/test_in.py", source)])?;
+    let session = WatchSession::spawn(&project)?;
+
+    fs::rename(outside.root().join("pkg"), project.root().join("pkg"))?;
+    assert_eq!(
+        session.run_after_edit()?,
+        Some(BTreeSet::from(["pkg/test_in.py::moved".to_owned()]))
+    );
+    Ok(())
+}
+
+#[test]
+fn one_save_causes_one_run() -> io::Result<()> {
+    let project = TestProject::with_files([
+        ("pkg/helper.py", "VALUE = 0\n"),
+        (
+            "pkg/test_in.py",
+            "import pkg.helper\nfrom tryke import test\n\n@test\ndef uses_helper():\n    pass\n",
+        ),
+        (
+            "pkg/test_other.py",
+            "from tryke import test\n\n@test\ndef unrelated():\n    pass\n",
+        ),
+    ])?;
+    let session = WatchSession::spawn(&project)?;
+    let expected = [BTreeSet::from(["pkg/test_in.py::uses_helper".to_owned()])];
+
+    // Saving also changes the folder, which Windows reports separately, and
+    // running the tests writes bytecode into it.
+    for save in 1..=6 {
+        let contents = format!("VALUE = {save}\n");
+        if save % 2 == 0 {
+            project.write("pkg/helper.py", contents)?;
+        } else {
+            // Many editors save by renaming a temporary file.
+            let temporary = project.write("pkg/helper.tmp", contents)?;
+            fs::rename(&temporary, temporary.with_extension("py"))?;
+        }
+        let mut runs = Vec::from_iter(session.next_run(RUN_TIMEOUT)?);
+        while let Some(run) = session.next_run(Duration::from_millis(500))? {
+            runs.push(run);
+        }
+        assert_eq!(runs, expected, "after save {save}");
+    }
+    Ok(())
+}
+
 proptest! {
     // Environment variables such as `PROPTEST_CASES` override these values.
     #![proptest_config(ProptestConfig {

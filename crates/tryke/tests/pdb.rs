@@ -180,6 +180,26 @@ fn quitting_the_debugger_fails_only_that_test() -> TestReturn {
 }
 
 #[test]
+fn quitting_the_debugger_skips_the_rest_of_a_doctest() -> TestReturn {
+    let project = TestProject::with_files([(
+        "test_debug.py",
+        r#"def documented():
+    """
+    >>> breakpoint()
+    >>> breakpoint()
+    """
+"#,
+    )])?;
+    let output = debug(&project, &[("(Pdb) ", "q\ny\n")], &[])?;
+    let text = stdout(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(text.matches("(Pdb) ").count(), 1, "{text}");
+    assert!(text.contains("1 failed"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn ctrl_c_at_the_prompt_restores_the_terminal() -> TestReturn {
     let project = TestProject::with_files([("test_debug.py", BREAKPOINT_FIXTURE)])?;
     let output = debug(&project, &[("(Pdb) ", "\x03")], &[])?;

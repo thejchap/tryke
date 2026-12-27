@@ -79,7 +79,7 @@ tryke test tests/test_math.py --pdb
 (Pdb) c
 ```
 
-The usual [pdb commands](https://docs.python.org/3/library/pdb.html#debugger-commands) work, and `c` continues the run. `pdb.set_trace()` and debuggers selected with `PYTHONBREAKPOINT` work too.
+The usual [pdb commands](https://docs.python.org/3/library/pdb.html#debugger-commands) work, and `c` continues the run. `pdb.set_trace()` and debuggers selected with `PYTHONBREAKPOINT` work too. In doctests, use pdb: Python's `doctest` module hides the prompts of other debuggers and of `input()`.
 
 With `--pdb`:
 

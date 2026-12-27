@@ -194,13 +194,13 @@ class Worker:
 
     def on_interrupt(self, _signum: int, _frame: FrameType | None) -> None:
         """Interrupt the running test, but let fixture teardown finish."""
+        # Code paused at a breakpoint would stay paused, or pause again on its next
+        # line, so fixture teardown can only finish without the debugger.
+        if self._debugger is not None:
+            self._debugger.detach()
         if self._running_test and not any(
             executor.tearing_down for executor in self._executors.values()
         ):
-            # A test paused at a breakpoint would pause again on the next line
-            # it runs, so fixture teardown needs the debugger gone.
-            if self._debugger is not None:
-                self._debugger.detach()
             raise KeyboardInterrupt
         self._interrupted = True
 

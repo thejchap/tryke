@@ -634,6 +634,10 @@ impl DebugClient {
     /// Attaches with breakpoints at `lines` of `file`, then lets the tests start.
     fn attach(&mut self, file: &Path, lines: &[u32]) -> io::Result<()> {
         let breakpoints: Vec<_> = lines.iter().map(|line| json!({"line": line})).collect();
+        // Editors send plain Windows paths, without the verbatim prefix that
+        // `canonicalize` adds.
+        let file = file.to_string_lossy();
+        let file = file.strip_prefix(r"\\?\").unwrap_or(&file);
         self.request("initialize", &json!({"adapterID": "tryke-test"}))?;
         self.wait_for("initialize")?;
         // debugpy rejects an attach request whose arguments are empty.
@@ -698,6 +702,8 @@ impl DebugClient {
             .ok_or_else(|| io::Error::other(format!("no thread in {stopped}")))?;
         self.request("stackTrace", &json!({"threadId": thread}))?;
         let stack = self.wait_for("stackTrace")?;
+        // Shown only when the test fails, to explain an unexpected pause.
+        eprintln!("Paused at {}", stack["stackFrames"][0]);
         let line = stack["stackFrames"][0]["line"]
             .as_u64()
             .ok_or_else(|| io::Error::other(format!("no line in {stack}")))?;
@@ -705,7 +711,8 @@ impl DebugClient {
     }
 }
 
-/// Line 5 runs at import, 14 in the first test and 19 is a `breakpoint()`.
+/// Line 5 runs at import, 10 and 15 in fixture teardown, 19 in the first test,
+/// and 24 is a `breakpoint()`.
 const DEBUG_SOURCE: &str = r#"import pathlib
 
 from tryke import Depends, expect, fixture, test
@@ -717,8 +724,13 @@ def resource() -> None:
     yield
     pathlib.Path(__file__).with_name("teardown").touch()
 
+@fixture(per="scope")
+def scoped() -> None:
+    yield
+    pathlib.Path(__file__).with_name("scope-teardown").touch()
+
 @test
-def first(_: None = Depends(resource)):
+def first(_: None = Depends(resource), __: None = Depends(scoped)):
     expect(VALUE).to_equal(1)
 
 @test
@@ -728,13 +740,18 @@ def second():
     expect(marker).to_equal(2)
 "#;
 
-/// Starts a debug run and returns its session and `debug_ready` message.
-fn start_debug_run() -> io::Result<(ServerSession, serde_json::Value)> {
+/// Starts a debug run of the tests that match `filter`, and returns its session
+/// and `debug_ready` message.
+fn start_debug_run(filter: &str) -> io::Result<(ServerSession, serde_json::Value)> {
     let project = TestProject::with_files([("test_debug.py", DEBUG_SOURCE)])?;
     let mut session = ServerSession::spawn_for("server", project)?;
-    session.send(
-        r#"{"jsonrpc":"2.0","id":1,"method":"run","params":{"run_id":"dbg","debug":true}}"#,
-    )?;
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "run",
+        "params": {"run_id": "dbg", "debug": true, "filter": filter},
+    });
+    session.send(request.to_string())?;
     assert_eq!(session.read_message()["method"], "run_start");
     let ready = session.read_message();
     assert_eq!(ready["method"], "debug_ready", "{ready}");
@@ -749,10 +766,10 @@ fn start_debug_run() -> io::Result<(ServerSession, serde_json::Value)> {
 
 #[test]
 fn debug_run_pauses_at_breakpoints() -> io::Result<()> {
-    let (mut session, ready) = start_debug_run()?;
+    let (mut session, ready) = start_debug_run("first or second")?;
     let file = session._project.root().join("test_debug.py");
     let mut debugger = DebugClient::connect(&ready)?;
-    debugger.attach(&file, &[5, 14])?;
+    debugger.attach(&file, &[5, 19])?;
 
     let mut lines = Vec::new();
     for _ in 0..3 {
@@ -761,7 +778,7 @@ fn debug_run_pauses_at_breakpoints() -> io::Result<()> {
         debugger.request("continue", &json!({"threadId": thread}))?;
     }
     // debugpy stops on the line after a `breakpoint()` call.
-    assert_eq!(lines, [5, 14, 20]);
+    assert_eq!(lines, [5, 19, 25]);
 
     let run = session.read_response();
     assert_eq!(run["result"]["summary"]["passed"], 2, "{run}");
@@ -779,23 +796,29 @@ fn debug_run_pauses_at_breakpoints() -> io::Result<()> {
 
 #[test]
 fn debug_run_can_be_cancelled_before_and_after_attaching() -> io::Result<()> {
-    for attach in [false, true] {
-        let (mut session, ready) = start_debug_run()?;
+    // The line to pause at, or `None` to cancel while nobody has attached.
+    for paused_at in [None, Some(19), Some(10), Some(15)] {
+        let (mut session, ready) = start_debug_run("first")?;
         let root = session._project.root().to_path_buf();
         let mut debugger = None;
-        if attach {
+        if let Some(line) = paused_at {
             let client = debugger.insert(DebugClient::connect(&ready)?);
-            client.attach(&root.join("test_debug.py"), &[14])?;
-            assert_eq!(client.wait_for_pause()?.1, 14);
+            client.attach(&root.join("test_debug.py"), &[line])?;
+            assert_eq!(client.wait_for_pause()?.1, u64::from(line));
         }
         session.send(r#"{"jsonrpc":"2.0","id":2,"method":"cancel","params":{"run_id":"dbg"}}"#)?;
         let accepted = session.read_response();
         assert_eq!(accepted["result"]["accepted"], true, "{accepted}");
         let run = session.read_response();
         assert_eq!(run["result"]["cancelled"], true, "{run}");
-        assert_eq!(run["result"]["summary"]["passed"], 0, "{run}");
         if cfg!(unix) {
-            assert_eq!(root.join("teardown").exists(), attach, "attached: {attach}");
+            for marker in ["teardown", "scope-teardown"] {
+                assert_eq!(
+                    root.join(marker).exists(),
+                    paused_at.is_some(),
+                    "{marker}, paused at {paused_at:?}"
+                );
+            }
         }
     }
     Ok(())
@@ -803,7 +826,7 @@ fn debug_run_can_be_cancelled_before_and_after_attaching() -> io::Result<()> {
 
 #[test]
 fn closing_input_ends_a_debug_run_nobody_attached_to() -> io::Result<()> {
-    let (mut session, _ready) = start_debug_run()?;
+    let (mut session, _ready) = start_debug_run("first or second")?;
     assert!(session.close_and_wait()?.success());
     Ok(())
 }
@@ -811,10 +834,10 @@ fn closing_input_ends_a_debug_run_nobody_attached_to() -> io::Result<()> {
 #[cfg(unix)]
 #[test]
 fn debug_run_reports_tests_after_the_process_dies() -> io::Result<()> {
-    let (session, ready) = start_debug_run()?;
+    let (session, ready) = start_debug_run("first or second")?;
     let file = session._project.root().join("test_debug.py");
     let mut debugger = DebugClient::connect(&ready)?;
-    debugger.attach(&file, &[14])?;
+    debugger.attach(&file, &[19])?;
     debugger.wait_for_pause()?;
     let pid = ready["params"]["pid"].to_string();
     assert!(
@@ -849,12 +872,14 @@ fn debug_run_without_a_debugger_to_wait_for_still_answers() -> io::Result<()> {
         Ok(answer)
     };
 
-    let empty = run(TestProject::new()?)?;
+    // With nothing to debug, a broken debugpy does not matter.
+    let broken_debugpy = ("debugpy.py", "raise ImportError('debugpy is broken')\n");
+    let empty = run(TestProject::with_files([broken_debugpy])?)?;
     assert_eq!(empty["result"]["summary"]["passed"], 0, "{empty}");
 
     let broken = run(TestProject::with_files([
         ("test_match.py", match_body()),
-        ("debugpy.py", "raise ImportError('debugpy is broken')\n"),
+        broken_debugpy,
     ])?)?;
     assert_eq!(broken["error"]["code"], -32000, "{broken}");
     let message = broken["error"]["message"].as_str().unwrap_or_default();

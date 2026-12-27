@@ -4,7 +4,7 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{Arc, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -22,7 +22,7 @@ use tryke_discovery::SchedulingHistory;
 use tryke_runner::protocol::DebuggerAddress;
 use tryke_runner::{DistMode, ScheduleOptions, WorkerPool, WorkerRun, plan_work_units};
 use tryke_types::filter::TestFilter;
-use tryke_types::{RunSummary, TestItem, TestOutcome};
+use tryke_types::{HookItem, RunSummary, TestItem, TestOutcome};
 
 use crate::protocol::{
     CancelParams, CancelResponse, Capabilities, DEBUGGER_FAILED, DebugAdapter, DebugReadyParams,
@@ -167,7 +167,8 @@ impl RunDispatcher {
 
             let response = match result {
                 Ok(RunOutcome::Finished(run)) => Response::new(request.id, run).into_json_line(),
-                Ok(RunOutcome::DebuggerFailed(message)) => {
+                Ok(RunOutcome::DebuggerFailed(DebuggerFailed(error))) => {
+                    let message = format!("Failed to start the debugger: {error:#}");
                     ErrorResponse::new(Some(request.id), DEBUGGER_FAILED, message).into_json_line()
                 }
                 Err(error) => {
@@ -601,43 +602,86 @@ fn count_files(tests: &[TestItem]) -> usize {
 /// How an accepted run ended.
 enum RunOutcome {
     Finished(RunResponse),
-    /// The debugger could not start, so no tests ran. Holds the reason.
-    DebuggerFailed(String),
+    DebuggerFailed(DebuggerFailed),
 }
 
-/// The workers that a run executes on.
-enum RunWorkers {
-    Shared,
-    Debug(WorkerPool, DebuggerAddress),
-    DebuggerFailed(String),
-    Cancelled,
+/// The debugger could not start, so no tests ran.
+struct DebuggerFailed(anyhow::Error);
+
+struct PreparedRun {
+    selection: Selection,
+    /// Set if this run needs a debugger. Other runs use the shared workers.
+    debugger: Option<(WorkerPool, DebuggerAddress)>,
+    cancelled: bool,
 }
 
-async fn prepare_workers(
+/// Selects the tests of a run and gets new processes ready for them.
+async fn prepare_run(
+    params: &RunParams,
+    filter: &TestFilter,
+    discoverer: &tokio::sync::Mutex<tryke_discovery::Discoverer>,
     pool: &WorkerPool,
-    debug: bool,
     cancel: &CancellationToken,
-) -> anyhow::Result<RunWorkers> {
-    if debug {
-        // The debugged process is new, so the shared workers can stay as they
-        // are until the next normal run restarts them.
-        let spawned = cancel.run_until_cancelled(pool.spawn_debug()).await;
-        return Ok(match spawned {
-            Some(Ok((debug_pool, address))) => RunWorkers::Debug(debug_pool, address),
-            Some(Err(error)) => {
-                RunWorkers::DebuggerFailed(format!("Failed to start the debugger: {error:#}"))
+) -> anyhow::Result<Result<PreparedRun, DebuggerFailed>> {
+    let mut debugger = None;
+    let (mut selection, cancelled) = if params.debug {
+        // Selecting first avoids starting debugpy with nothing to debug. The
+        // shared workers can stay as they are until the next normal run.
+        let selection = select_run(discoverer, params, filter).await;
+        let mut cancelled = cancel.is_cancelled();
+        if !cancelled && !selection.tests.is_empty() {
+            match cancel.run_until_cancelled(pool.spawn_debug()).await {
+                Some(Ok(started)) => debugger = Some(started),
+                Some(Err(error)) => return Ok(Err(DebuggerFailed(error))),
+                None => cancelled = true,
             }
-            None => RunWorkers::Cancelled,
-        });
-    }
-    // Every server run must execute against current source. A worker that
-    // cannot be restarted is still holding the previous interpreter, so fail
-    // the run rather than reporting stale results as fresh ones.
-    let Some(restarted) = cancel.run_until_cancelled(pool.restart_workers()).await else {
-        return Ok(RunWorkers::Cancelled);
+        }
+        (selection, cancelled)
+    } else {
+        // Every server run must execute against current source. A worker that
+        // cannot be restarted is still holding the previous interpreter, so fail
+        // the run rather than reporting stale results as fresh ones.
+        let restarted = cancel.run_until_cancelled(pool.restart_workers()).await;
+        let cancelled = restarted.is_none();
+        restarted
+            .unwrap_or(Ok(()))
+            .context("Failed to restart workers before run")?;
+        (select_run(discoverer, params, filter).await, cancelled)
     };
-    restarted.context("Failed to restart workers before run")?;
-    Ok(RunWorkers::Shared)
+    // A run cancelled before it started still reports itself, with no tests, so
+    // clients see the same notifications for every accepted run.
+    if cancelled {
+        selection.tests.clear();
+    }
+    Ok(Ok(PreparedRun {
+        selection,
+        debugger,
+        cancelled,
+    }))
+}
+
+struct Selection {
+    tests: Vec<TestItem>,
+    hooks: Vec<HookItem>,
+    duration: Duration,
+}
+
+async fn select_run(
+    discoverer: &tokio::sync::Mutex<tryke_discovery::Discoverer>,
+    params: &RunParams,
+    filter: &TestFilter,
+) -> Selection {
+    let start = Instant::now();
+    let (all_tests, hooks) = {
+        let guard = discoverer.lock().await;
+        (guard.tests(), guard.hooks())
+    };
+    let tests = select_tests(params.tests.as_deref(), filter, all_tests);
+    Selection {
+        tests,
+        hooks,
+        duration: start.elapsed(),
+    }
 }
 
 /// The run already has its results, so a failed cleanup must not change them.
@@ -677,29 +721,20 @@ async fn execute_run(
     cancel: &CancellationToken,
 ) -> anyhow::Result<RunOutcome> {
     let run_id = run_params.run_id.clone();
-    let mut cancelled = false;
-    let (debug_pool, debugger) = match prepare_workers(pool, run_params.debug, cancel).await? {
-        RunWorkers::Shared => (None, None),
-        RunWorkers::Debug(debug_pool, address) => (Some(debug_pool), Some(address)),
-        RunWorkers::DebuggerFailed(message) => return Ok(RunOutcome::DebuggerFailed(message)),
-        RunWorkers::Cancelled => {
-            cancelled = true;
-            (None, None)
-        }
+    let prepared = prepare_run(&run_params, filter, discoverer, pool, cancel).await?;
+    let PreparedRun {
+        selection,
+        debugger,
+        mut cancelled,
+    } = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return Ok(RunOutcome::DebuggerFailed(error)),
     };
-    let discovery_start = Instant::now();
-    let (all_tests, hooks) = {
-        let guard = discoverer.lock().await;
-        (guard.tests(), guard.hooks())
-    };
-    // A run cancelled before it started still reports itself, with no tests, so
-    // clients see the same notifications for every accepted run.
-    let tests = if cancelled {
-        Vec::new()
-    } else {
-        select_tests(run_params.tests.as_deref(), filter, all_tests)
-    };
-    let discovery_duration = discovery_start.elapsed();
+    let Selection {
+        tests,
+        hooks,
+        duration: discovery_duration,
+    } = selection;
 
     let file_count = count_files(&tests);
 
@@ -715,12 +750,13 @@ async fn execute_run(
     )
     .await?;
 
-    // Nothing waits for a debugger when there is nothing to run.
-    if let Some(address) = debugger
-        && !tests.is_empty()
-    {
-        send_debug_ready(outbound_tx, &run_id, address).await?;
-    }
+    let debug_pool = match debugger {
+        Some((debug_pool, address)) => {
+            send_debug_ready(outbound_tx, &run_id, address).await?;
+            Some(debug_pool)
+        }
+        None => None,
+    };
 
     let test_start = Instant::now();
     // Server uses test-level distribution by default.
@@ -994,7 +1030,6 @@ mod tests {
         pin::Pin,
         sync::Arc,
         task::{Context, Poll},
-        time::Duration,
     };
 
     use bytes::Bytes;

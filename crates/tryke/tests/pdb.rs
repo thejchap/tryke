@@ -13,44 +13,56 @@ type TestReturn = Result<(), Box<dyn std::error::Error>>;
 /// Prints the terminal's output, then whether the terminal still echoes, and
 /// exits with the command's status.
 const TERMINAL_DRIVER: &str = r#"
-import json, os, pty, select, subprocess, sys, termios, time
+import json, os, select, signal, subprocess, sys, termios, time
+
+# Whatever goes wrong below, never outlive the test.
+signal.alarm(40)
 
 script, *command = sys.argv[1:]
 steps = json.loads(script)
 if not steps:
     sys.exit(subprocess.run(command, start_new_session=True).returncode)
 
-# The parent keeps its own copy of the terminal, so it can read the settings
-# after the command exits.
 controller, terminal = os.openpty()
 pid = os.fork()
 if pid == 0:
+    # Stand in for the shell. macOS revokes the terminal when its session
+    # leader exits, so this process must outlive the command to check it.
+    os.close(controller)
     os.login_tty(terminal)
     os.environ["TERM"] = "xterm"
-    os.execv(command[0], command)
+    # Ctrl+C reaches this process too. A handler, unlike SIG_IGN, is not
+    # inherited by the command.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    status = subprocess.call(command)
+    echo = bool(termios.tcgetattr(0)[3] & termios.ECHO)
+    os.write(1, f"\nterminal echo: {echo}\n".encode())
+    termios.tcdrain(1)
+    os._exit(status)
 
+os.close(terminal)
 seen = b""
 searched = 0
-status = None
 deadline = time.monotonic() + 20
-while time.monotonic() < deadline:
-    # Check for the exit first, so that the last output is still read.
-    done, wait_status = os.waitpid(pid, os.WNOHANG)
-    while select.select([controller], [], [], 0.05)[0]:
-        seen += os.read(controller, 65536)
-    if done:
-        status = os.waitstatus_to_exitcode(wait_status)
+while (left := deadline - time.monotonic()) > 0:
+    if not select.select([controller], [], [], left)[0]:
         break
+    try:
+        data = os.read(controller, 65536)
+    except OSError:
+        data = b""
+    # The session is over: Linux raises an error and macOS reads nothing.
+    if not data:
+        break
+    seen += data
     if steps and (at := seen.find(steps[0][0].encode(), searched)) >= 0:
         searched = at + len(steps[0][0])
         os.write(controller, steps.pop(0)[1].encode())
-sys.stdout.write(seen.decode())
-if status is None:
-    os.kill(pid, 9)
+print(seen.decode(), flush=True)
+if left <= 0 or time.monotonic() >= deadline:
+    os.killpg(pid, signal.SIGKILL)
     sys.exit("timed out")
-echo = bool(termios.tcgetattr(terminal)[3] & termios.ECHO)
-print(f"\nterminal echo: {echo}")
-sys.exit(status)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 "#;
 
 const BREAKPOINT_FIXTURE: &str = r#"from tryke import expect, test

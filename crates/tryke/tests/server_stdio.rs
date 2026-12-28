@@ -78,7 +78,11 @@ impl ServerSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(log) = log {
-            server.env("TRYKE_LOG", "debug").stderr(log);
+            // An inherited `RUST_LOG` would override `TRYKE_LOG`.
+            server
+                .env_remove("RUST_LOG")
+                .env("TRYKE_LOG", "debug")
+                .stderr(log);
         }
         let mut child = server.spawn()?;
 

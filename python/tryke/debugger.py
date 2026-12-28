@@ -7,6 +7,7 @@ import and patches the interpreter.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,9 @@ from debugpy.server import api
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+# A child of the worker's logger, so it shares its handler and level.
+_log = logging.getLogger("tryke.worker.debugger")
 
 
 @contextlib.contextmanager
@@ -42,6 +46,7 @@ class Debugger:
 
     host: str
     port: int
+    detached: bool
 
     def __init__(self) -> None:
         # A debugged child process also waits for the client to attach to it,
@@ -50,14 +55,23 @@ class Debugger:
         with _stdio_detached():
             self.host, self.port = debugpy.listen(("127.0.0.1", 0))
         self._attached = False
+        self.detached = False
+        _log.debug("listening on %s:%d (pid=%d)", self.host, self.port, os.getpid())
 
     def ensure_attached(self) -> None:
         """Wait, without a time limit, until a debugger has attached once."""
         if not self._attached:
+            _log.debug("waiting for a debugger to attach")
             debugpy.wait_for_client()
             self._attached = True
+            _log.debug("debugger attached")
 
     def detach(self) -> None:
-        """Remove every breakpoint and let paused code continue."""
+        """Remove every breakpoint and let paused code continue.
+
+        Runs in a signal handler, where logging is unsafe, so the worker logs
+        this later.
+        """
         # debugpy has no public way to detach from inside the process.
         api.pydevd.stoptrace()
+        self.detached = True

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use log::{debug, trace};
+use log::{Level, debug, log_enabled, trace};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio_util::task::AbortOnDropHandle;
@@ -364,6 +364,8 @@ fn send_interrupt(_child: &Child) -> bool {
 
 /// Spawn a tokio task that continuously reads `stderr` into `buf` until
 /// EOF or a read error, capping the buffer at `STDERR_RETAIN_BYTES`.
+/// At debug level it also logs each line, because the buffer is otherwise
+/// only shown when a worker fails.
 /// The task is aborted when the returned handle is dropped.
 fn spawn_stderr_drainer(
     stderr: tokio::process::ChildStderr,
@@ -372,10 +374,19 @@ fn spawn_stderr_drainer(
     AbortOnDropHandle::new(tokio::spawn(async move {
         let mut reader = stderr;
         let mut chunk = [0u8; 8192];
+        let mut unlogged = Vec::new();
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) => break,
-                Ok(n) => append_stderr(&buf, &chunk[..n]),
+                Ok(n) => {
+                    append_stderr(&buf, &chunk[..n]);
+                    if log_enabled!(Level::Debug) {
+                        unlogged.extend_from_slice(&chunk[..n]);
+                        for line in take_lines(&mut unlogged) {
+                            debug!("Worker stderr: {line}");
+                        }
+                    }
+                }
                 Err(e) => {
                     trace!("Stderr drainer: read error: {e}");
                     break;
@@ -383,6 +394,21 @@ fn spawn_stderr_drainer(
             }
         }
     }))
+}
+
+/// Remove the complete lines from `pending` and return them without their line
+/// endings. An unfinished line stays, unless it reaches `STDERR_RETAIN_BYTES`.
+fn take_lines(pending: &mut Vec<u8>) -> Vec<String> {
+    let end = match pending.iter().rposition(|&byte| byte == b'\n') {
+        Some(newline) => newline + 1,
+        None if pending.len() >= STDERR_RETAIN_BYTES => pending.len(),
+        None => return Vec::new(),
+    };
+    let complete: Vec<u8> = pending.drain(..end).collect();
+    String::from_utf8_lossy(&complete)
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Append `data` to `buf`, capping it at `STDERR_RETAIN_BYTES` by
@@ -454,6 +480,23 @@ mod tests {
             expected_assertions: vec![],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn take_lines_keeps_an_unfinished_line() {
+        let mut pending = b"one\r\ntwo\nthr".to_vec();
+        assert_eq!(take_lines(&mut pending), ["one", "two"]);
+        assert!(take_lines(&mut pending).is_empty());
+        pending.extend_from_slice(b"ee\n");
+        assert_eq!(take_lines(&mut pending), ["three"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn take_lines_gives_up_on_an_endless_line() {
+        let mut pending = vec![b'x'; STDERR_RETAIN_BYTES];
+        assert_eq!(take_lines(&mut pending).len(), 1);
+        assert!(pending.is_empty());
     }
 
     #[test]

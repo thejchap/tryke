@@ -2,6 +2,7 @@
 //! 2.0 over the real binary's stdin/stdout, the way an editor plugin owns
 //! a spawned server child.
 
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -62,15 +63,24 @@ impl ServerSession {
     }
 
     fn spawn_for(command: &str, project: TestProject) -> io::Result<Self> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tryke"))
+        Self::spawn_with_log(command, project, None)
+    }
+
+    /// Like `spawn_for`, and writes debug logs to `log` if there is one.
+    fn spawn_with_log(command: &str, project: TestProject, log: Option<File>) -> io::Result<Self> {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_tryke"));
+        server
             .args([command, "--root"])
             .arg(project.root())
             .args(["--python", &tryke_testing::python_bin()])
             .args(["--workers", "1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        if let Some(log) = log {
+            server.env("TRYKE_LOG", "debug").stderr(log);
+        }
+        let mut child = server.spawn()?;
 
         let stdin = child.stdin.take();
         let stdout = child
@@ -743,8 +753,15 @@ def second():
 /// Starts a debug run of the tests that match `filter`, and returns its session
 /// and `debug_ready` message.
 fn start_debug_run(filter: &str) -> io::Result<(ServerSession, serde_json::Value)> {
+    start_logged_debug_run(filter, None)
+}
+
+fn start_logged_debug_run(
+    filter: &str,
+    log: Option<File>,
+) -> io::Result<(ServerSession, serde_json::Value)> {
     let project = TestProject::with_files([("test_debug.py", DEBUG_SOURCE)])?;
-    let mut session = ServerSession::spawn_for("server", project)?;
+    let mut session = ServerSession::spawn_with_log("server", project, log)?;
     let request = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -752,7 +769,12 @@ fn start_debug_run(filter: &str) -> io::Result<(ServerSession, serde_json::Value
         "params": {"run_id": "dbg", "debug": true, "filter": filter},
     });
     session.send(request.to_string())?;
-    assert_eq!(session.read_message()["method"], "run_start");
+    let mut started = session.read_message();
+    // The file watcher may still report the files created above.
+    while started["method"] == "discover_complete" {
+        started = session.read_message();
+    }
+    assert_eq!(started["method"], "run_start", "{started}");
     let ready = session.read_message();
     assert_eq!(ready["method"], "debug_ready", "{ready}");
     assert_eq!(ready["params"]["run_id"], "dbg", "{ready}");
@@ -820,6 +842,40 @@ fn debug_run_can_be_cancelled_before_and_after_attaching() -> io::Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn debug_run_logs_each_step_of_attaching() -> io::Result<()> {
+    // Outside the tested project, whose files the server watches.
+    let logs = TestProject::with_files([("server.log", "")])?;
+    let path = logs.root().join("server.log");
+    let (mut session, ready) = start_logged_debug_run("first", Some(File::create(&path)?))?;
+    let mut debugger = DebugClient::connect(&ready)?;
+    debugger.attach(&session._project.root().join("test_debug.py"), &[19])?;
+    debugger.wait_for_pause()?;
+    session.send(r#"{"jsonrpc":"2.0","id":2,"method":"cancel","params":{"run_id":"dbg"}}"#)?;
+    session.read_response();
+    session.read_response();
+    assert!(session.close_and_wait()?.success());
+
+    let log = std::fs::read_to_string(path)?;
+    let mut steps = vec![
+        format!("listening on 127.0.0.1:{}", ready["params"]["port"]),
+        "waiting for a debugger to attach".to_owned(),
+        "debugger attached".to_owned(),
+    ];
+    // Windows kills the worker instead of interrupting it.
+    if cfg!(unix) {
+        steps.push("Debugger detached by an interrupt".to_owned());
+    }
+    let mut rest = log.as_str();
+    for step in steps {
+        let (_, after) = rest
+            .split_once(&step)
+            .ok_or_else(|| io::Error::other(format!("no {step:?} in order in {log}")))?;
+        rest = after;
     }
     Ok(())
 }

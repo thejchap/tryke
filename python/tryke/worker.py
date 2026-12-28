@@ -206,6 +206,8 @@ class Worker:
 
     def _finalize_all(self) -> None:
         """Tear down fixtures left over from a unit that did not finish."""
+        if self._debugger is not None and self._debugger.detached:
+            _log.debug("Debugger detached by an interrupt; finishing fixture teardown")
         for module_name, executor in self._executors.items():
             try:
                 executor.finalize()

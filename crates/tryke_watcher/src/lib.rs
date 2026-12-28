@@ -133,6 +133,7 @@ impl FileWatcher {
         // An exclude can re-include a file inside an excluded folder, so skip
         // whole folders only when no pattern does that.
         let has_reincludes = gitignore.num_whitelists() > 0;
+        let folder_ignore = Arc::clone(&gitignore);
         let is_ignored = move |path: &Path| {
             gitignore
                 .matched_path_or_any_parents(path, path.is_dir())
@@ -170,8 +171,7 @@ impl FileWatcher {
                             .filter(|path| path.is_dir() && !is_skipped_folder(path))
                             .cloned()
                             .collect();
-                        let is_skipped = is_skipped_folder.clone();
-                        paths.extend(files_in_folders(&walk_root, folders, is_skipped));
+                        paths.extend(files_in_folders(&walk_root, folders, &folder_ignore));
                     }
                     WatchEvent::Paths(relevant_paths(paths, |path| {
                         if is_python(path) {

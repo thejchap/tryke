@@ -301,18 +301,26 @@ impl Worker {
             return Err(anyhow!(message));
         };
 
-        let Err(error) = process.ping().await else {
-            return Ok(());
+        match process.ping().await {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.discard_failed("Worker ping failed", &error).await),
+        }
+    }
+
+    /// Discard a process that failed an RPC. The returned error includes the
+    /// process's stderr, which often holds the real reason.
+    async fn discard_failed(&mut self, prefix: &str, error: &anyhow::Error) -> anyhow::Error {
+        let stderr_output = match self.process.take() {
+            Some(mut process) => process.drain_stderr().await,
+            None => String::new(),
         };
-        let stderr_output = process.drain_stderr().await;
-        let message = format_worker_failure("Worker ping failed", &error, &stderr_output);
+        let message = format_worker_failure(prefix, error, &stderr_output);
 
         debug!("Worker: {message}");
 
         self.last_failure = Some(message.clone());
-        self.process = None;
 
-        Err(anyhow!(message))
+        anyhow!(message)
     }
 
     /// Start a process that a debugger can attach to.
@@ -321,12 +329,13 @@ impl Worker {
         let Some(process) = self.process.as_mut() else {
             return Err(anyhow!(WORKER_UNAVAILABLE));
         };
-        let address = process.start_debugger().await;
-        match address {
-            Ok(_) => self.debugged = true,
-            Err(_) => self.process = None,
+        match process.start_debugger().await {
+            Ok(address) => {
+                self.debugged = true;
+                Ok(address)
+            }
+            Err(error) => Err(self.discard_failed("Worker error", &error).await),
         }
-        address
     }
 
     async fn handle_control(&mut self, ctrl: WorkerCtrl) {

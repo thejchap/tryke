@@ -246,6 +246,8 @@ class Worker:
                 if self._interrupted:
                     return
                 try:
+                    if self._running_test and self._debugger is not None:
+                        self._debugger.ensure_attached()
                     result = self._dispatch(method, params)
                 finally:
                     self._running_test = False
@@ -323,8 +325,6 @@ class Worker:
             case "start_debugger":
                 return self._start_debugger()
             case "run_test":
-                if self._debugger is not None:
-                    self._debugger.ensure_attached()
                 xfail_raw = params.get("xfail")
                 raw_groups = params.get("groups", [])
                 groups = (
@@ -340,8 +340,6 @@ class Worker:
                     case_label=case_label,
                 )
             case "run_doctest":
-                if self._debugger is not None:
-                    self._debugger.ensure_attached()
                 return self._run_doctest(
                     self._require_str(params, "module", method),
                     str(params.get("object_path", "")),

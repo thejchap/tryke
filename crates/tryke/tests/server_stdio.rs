@@ -881,6 +881,26 @@ fn debug_run_logs_each_step_of_attaching() -> io::Result<()> {
 }
 
 #[test]
+fn debug_log_keeps_an_unfinished_last_line_of_worker_stderr() -> io::Result<()> {
+    let source = "import os\n\nfrom tryke import test\n\n\n\
+                  @test\ndef writes():\n    os.write(2, b'first\\nunfinished')\n";
+    let logs = TestProject::with_files([("server.log", "")])?;
+    let path = logs.root().join("server.log");
+    let project = TestProject::with_files([("test_stderr.py", source)])?;
+    let mut session = ServerSession::spawn_with_log("server", project, Some(File::create(&path)?))?;
+    session.send(r#"{"jsonrpc":"2.0","id":1,"method":"run","params":{"run_id":"r"}}"#)?;
+    let run = session.read_response();
+    assert_eq!(run["result"]["summary"]["passed"], 1, "{run}");
+    assert!(session.close_and_wait()?.success());
+
+    let log = std::fs::read_to_string(path)?;
+    for line in ["Worker stderr: first", "Worker stderr: unfinished"] {
+        assert!(log.contains(line), "no {line:?} in {log}");
+    }
+    Ok(())
+}
+
+#[test]
 fn closing_input_ends_a_debug_run_nobody_attached_to() -> io::Result<()> {
     let (mut session, _ready) = start_debug_run("first or second")?;
     assert!(session.close_and_wait()?.success());

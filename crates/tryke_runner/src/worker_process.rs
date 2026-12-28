@@ -285,10 +285,7 @@ impl WorkerProcess {
         // stderr pipe which gives the drainer its EOF. Idempotent on a
         // process that has already exited.
         let _ = self.child.start_kill();
-        if let Some(handle) = self.stderr_drainer.take() {
-            // A timeout drops the handle, which aborts the drainer.
-            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
-        }
+        finish_draining(self.stderr_drainer.take()).await;
         let bytes: Vec<u8> = {
             let mut g = self
                 .stderr_buf
@@ -309,7 +306,7 @@ impl WorkerProcess {
             mut child,
             stdin,
             mut stdout,
-            stderr_drainer: _stderr_drainer,
+            stderr_drainer,
             ..
         } = self;
 
@@ -332,10 +329,17 @@ impl WorkerProcess {
         }
 
         let _ = child.kill().await;
+        if log_enabled!(Level::Debug) {
+            finish_draining(stderr_drainer).await;
+        }
     }
 
     pub async fn shutdown(&mut self) {
         let _ = self.child.kill().await;
+        // The last lines matter only if they are logged.
+        if log_enabled!(Level::Debug) {
+            finish_draining(self.stderr_drainer.take()).await;
+        }
         // Killing the child closes stderr; the drainer will see EOF and
         // exit on its own — but dropping its abort-on-drop handle is the
         // explicit, immediate signal that we're done with it, and prevents
@@ -393,7 +397,18 @@ fn spawn_stderr_drainer(
                 }
             }
         }
+        if !unlogged.is_empty() {
+            debug!("Worker stderr: {}", String::from_utf8_lossy(&unlogged));
+        }
     }))
+}
+
+/// Wait briefly for the drainer of an exited worker to reach EOF. A process that
+/// the worker started may hold the pipe open, so this gives up and aborts it.
+async fn finish_draining(drainer: Option<AbortOnDropHandle<()>>) {
+    if let Some(drainer) = drainer {
+        let _ = tokio::time::timeout(Duration::from_millis(500), drainer).await;
+    }
 }
 
 /// Remove the complete lines from `pending` and return them without their line

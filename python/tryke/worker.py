@@ -88,7 +88,6 @@ from tryke.runner import (
     TestResult,
     build_executor_from_hooks,
     failed,
-    run_doctest,
     run_test,
 )
 
@@ -472,6 +471,10 @@ class Worker:
                 "",
                 "",
             )
+        # Imports readline on some Python versions, which must not happen before
+        # `_claim_terminal`.
+        from tryke.doctest_runner import run_doctest  # noqa: PLC0415
+
         return run_doctest(mod, object_path, capture=not self._interactive)
 
 

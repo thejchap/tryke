@@ -5,6 +5,7 @@ import inspect
 import io
 import json
 import signal
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -744,3 +745,23 @@ with describe("assertion helpers"):
             lookup_line=False,
         )
         expect(_is_user_frame(frame), "tryke internal frame is excluded").to_be_falsy()
+
+
+with describe("importing the worker"):
+
+    @test(name="does not import doctest, which can break the --pdb prompt")
+    def test_import_is_free_of_doctest() -> None:
+        # `doctest` imports readline up to Python 3.13.7. Checking for doctest
+        # itself catches a regression on every version.
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, tryke.worker; "
+                    "print(sorted({'doctest', 'pdb', 'readline'} & set(sys.modules)))"
+                ),
+            ],
+            text=True,
+        ).strip()
+        expect(out, "no debugger modules are loaded").to_equal("[]")

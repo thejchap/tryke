@@ -166,12 +166,12 @@ impl RunDispatcher {
             drop(request.active);
 
             let response = match result {
-                Ok(RunOutcome::Finished(run)) => Response::new(request.id, run).into_json_line(),
-                Ok(RunOutcome::DebuggerFailed(DebuggerFailed(error))) => {
+                Ok(run) => Response::new(request.id, run).into_json_line(),
+                Err(RunError::Debugger(error)) => {
                     let message = format!("Failed to start the debugger: {error:#}");
                     ErrorResponse::new(Some(request.id), DEBUGGER_FAILED, message).into_json_line()
                 }
-                Err(error) => {
+                Err(RunError::Fatal(error)) => {
                     dispatch_result = Err(error);
                     break;
                 }
@@ -599,14 +599,25 @@ fn count_files(tests: &[TestItem]) -> usize {
         .len()
 }
 
-/// How an accepted run ended.
-enum RunOutcome {
-    Finished(RunResponse),
-    DebuggerFailed(DebuggerFailed),
+/// Why an accepted run has no results.
+enum RunError {
+    /// The debugger could not start. The server can continue with other runs.
+    Debugger(anyhow::Error),
+    /// The session cannot continue.
+    Fatal(anyhow::Error),
 }
 
-/// The debugger could not start, so no tests ran.
-struct DebuggerFailed(anyhow::Error);
+impl From<anyhow::Error> for RunError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<NotificationError> for RunError {
+    fn from(error: NotificationError) -> Self {
+        Self::Fatal(error.into())
+    }
+}
 
 struct PreparedRun {
     selection: Selection,
@@ -622,7 +633,7 @@ async fn prepare_run(
     discoverer: &tokio::sync::Mutex<tryke_discovery::Discoverer>,
     pool: &WorkerPool,
     cancel: &CancellationToken,
-) -> anyhow::Result<Result<PreparedRun, DebuggerFailed>> {
+) -> Result<PreparedRun, RunError> {
     let mut debugger = None;
     let (mut selection, cancelled) = if params.debug {
         // Selecting first avoids starting debugpy with nothing to debug. The
@@ -632,7 +643,7 @@ async fn prepare_run(
         if !cancelled && !selection.tests.is_empty() {
             match cancel.run_until_cancelled(pool.spawn_debug()).await {
                 Some(Ok(started)) => debugger = Some(started),
-                Some(Err(error)) => return Ok(Err(DebuggerFailed(error))),
+                Some(Err(error)) => return Err(RunError::Debugger(error)),
                 None => cancelled = true,
             }
         }
@@ -653,11 +664,11 @@ async fn prepare_run(
     if cancelled {
         selection.tests.clear();
     }
-    Ok(Ok(PreparedRun {
+    Ok(PreparedRun {
         selection,
         debugger,
         cancelled,
-    }))
+    })
 }
 
 struct Selection {
@@ -694,18 +705,17 @@ async fn stop_debug_pool(debug_pool: WorkerPool) {
 async fn send_debug_ready(
     outbound_tx: &mpsc::Sender<Bytes>,
     run_id: &str,
-    address: DebuggerAddress,
+    address: &DebuggerAddress,
 ) -> Result<(), NotificationError> {
-    let DebuggerAddress { host, port, pid } = address;
     send_notification(
         outbound_tx,
         NotificationMethod::DebugReady,
         DebugReadyParams {
             run_id: run_id.to_owned(),
             adapter: DebugAdapter::Debugpy,
-            host,
-            port,
-            pid,
+            host: address.host.clone(),
+            port: address.port,
+            pid: address.pid,
         },
     )
     .await
@@ -719,17 +729,13 @@ async fn execute_run(
     pool: &WorkerPool,
     history: &mut SchedulingHistory,
     cancel: &CancellationToken,
-) -> anyhow::Result<RunOutcome> {
+) -> Result<RunResponse, RunError> {
     let run_id = run_params.run_id.clone();
-    let prepared = prepare_run(&run_params, filter, discoverer, pool, cancel).await?;
     let PreparedRun {
         selection,
         debugger,
         mut cancelled,
-    } = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => return Ok(RunOutcome::DebuggerFailed(error)),
-    };
+    } = prepare_run(&run_params, filter, discoverer, pool, cancel).await?;
     let Selection {
         tests,
         hooks,
@@ -750,13 +756,9 @@ async fn execute_run(
     )
     .await?;
 
-    let debug_pool = match debugger {
-        Some((debug_pool, address)) => {
-            send_debug_ready(outbound_tx, &run_id, address).await?;
-            Some(debug_pool)
-        }
-        None => None,
-    };
+    if let Some((_, address)) = &debugger {
+        send_debug_ready(outbound_tx, &run_id, address).await?;
+    }
 
     let test_start = Instant::now();
     // Server uses test-level distribution by default.
@@ -779,10 +781,8 @@ async fn execute_run(
     } else {
         history
     };
-    let mut stream = debug_pool
-        .as_ref()
-        .unwrap_or(pool)
-        .submit(partition.units)?;
+    let run_pool = debugger.as_ref().map_or(pool, |(debug_pool, _)| debug_pool);
+    let mut stream = run_pool.submit(partition.units)?;
     let mut summary = RunSummary::default();
     cancelled |= stream_results(
         &mut stream,
@@ -793,7 +793,7 @@ async fn execute_run(
         &mut summary,
     )
     .await?;
-    if let Some(debug_pool) = debug_pool {
+    if let Some((debug_pool, _)) = debugger {
         stop_debug_pool(debug_pool).await;
     }
 
@@ -817,11 +817,11 @@ async fn execute_run(
     )
     .await?;
 
-    Ok(RunOutcome::Finished(RunResponse {
+    Ok(RunResponse {
         run_id,
         summary,
         cancelled,
-    }))
+    })
 }
 
 /// Processes one newline-delimited JSON-RPC request.
@@ -1142,10 +1142,8 @@ mod tests {
             &mut SchedulingHistory::default(),
             &request.active.cancel,
         )
-        .await?;
-        let RunOutcome::Finished(run) = run else {
-            anyhow::bail!("the debugger failed to start");
-        };
+        .await
+        .map_err(|(RunError::Debugger(error) | RunError::Fatal(error))| error)?;
         Ok(Some(Response::new(request.id, run).into_json_line()?))
     }
 

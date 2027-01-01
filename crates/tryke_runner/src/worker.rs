@@ -64,7 +64,10 @@ enum UnitExit {
 pub(crate) enum WorkerCtrl {
     Ping(oneshot::Sender<Result<()>>),
     Restart(oneshot::Sender<Result<()>>),
-    StartDebugger(oneshot::Sender<Result<DebuggerAddress>>),
+    StartDebugger {
+        cancel: CancellationToken,
+        ack: oneshot::Sender<Result<Option<DebuggerAddress>>>,
+    },
 }
 
 fn format_worker_failure(prefix: &str, error: &dyn std::fmt::Display, stderr: &str) -> String {
@@ -324,15 +327,31 @@ impl Worker {
     }
 
     /// Start a process that a debugger can attach to.
-    async fn start_debugger(&mut self) -> Result<DebuggerAddress> {
-        self.warm_process().await?;
+    async fn start_debugger(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<DebuggerAddress>> {
+        let warmed = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            result = self.warm_process() => Some(result),
+        };
+        let Some(warmed) = warmed else {
+            self.reset_process().await;
+            return Ok(None);
+        };
+        warmed?;
+        if cancel.is_cancelled() {
+            self.reset_process().await;
+            return Ok(None);
+        }
         let Some(process) = self.process.as_mut() else {
             return Err(anyhow!(WORKER_UNAVAILABLE));
         };
         match process.start_debugger().await {
             Ok(address) => {
                 self.debugged = true;
-                Ok(address)
+                Ok(Some(address))
             }
             Err(error) => Err(self.discard_failed("Worker error", &error).await),
         }
@@ -365,9 +384,9 @@ impl Worker {
                 self.reset_process().await;
                 let _ = ack_tx.send(Ok(()));
             }
-            WorkerCtrl::StartDebugger(ack_tx) => {
+            WorkerCtrl::StartDebugger { cancel, ack } => {
                 trace!("Worker: start debugger");
-                let _ = ack_tx.send(self.start_debugger().await);
+                let _ = ack.send(self.start_debugger(&cancel).await);
             }
         }
     }

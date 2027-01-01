@@ -641,10 +641,10 @@ async fn prepare_run(
         let selection = select_run(discoverer, params, filter).await;
         let mut cancelled = cancel.is_cancelled();
         if !cancelled && !selection.tests.is_empty() {
-            match cancel.run_until_cancelled(pool.spawn_debug()).await {
-                Some(Ok(started)) => debugger = Some(started),
-                Some(Err(error)) => return Err(RunError::Debugger(error)),
-                None => cancelled = true,
+            match pool.spawn_debug(cancel).await {
+                Ok(Some(started)) => debugger = Some(started),
+                Ok(None) => cancelled = true,
+                Err(error) => return Err(RunError::Debugger(error)),
             }
         }
         (selection, cancelled)

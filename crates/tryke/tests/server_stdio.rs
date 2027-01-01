@@ -966,3 +966,69 @@ fn debug_run_without_a_debugger_to_wait_for_still_answers() -> io::Result<()> {
     assert!(message.contains("debugpy is broken"), "{message}");
     Ok(())
 }
+
+#[test]
+fn cancelling_during_debugger_startup_lets_listen_finish() -> io::Result<()> {
+    let fake_debugpy = r"from pathlib import Path
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def configure(**_kwargs):
+    pass
+
+
+def listen(address):
+    (ROOT / 'listen_started').write_text('1')
+    time.sleep(0.3)
+    (ROOT / 'listen_finished').write_text('1')
+    return address
+";
+    let project = TestProject::with_files([
+        ("test_match.py", match_body()),
+        ("debugpy/__init__.py", fake_debugpy),
+        ("debugpy/server/__init__.py", ""),
+        ("debugpy/server/api.py", ""),
+    ])?;
+    let started = project.root().join("listen_started");
+    let finished = project.root().join("listen_finished");
+
+    let mut session = ServerSession::spawn_for("server", project)?;
+    session.send(
+        r#"{"jsonrpc":"2.0","id":1,"method":"run","params":{"run_id":"dbg","debug":true}}"#,
+    )?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "debugpy.listen() never started"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    session.send(r#"{"jsonrpc":"2.0","id":2,"method":"cancel","params":{"run_id":"dbg"}}"#)?;
+
+    let mut run = None;
+    let mut cancel = None;
+    while run.is_none() || cancel.is_none() {
+        let message = session.read_message();
+        assert_ne!(message["method"], "debug_ready", "{message}");
+        match message.get("id").and_then(serde_json::Value::as_u64) {
+            Some(1) => run = Some(message),
+            Some(2) => cancel = Some(message),
+            _ => {}
+        }
+    }
+
+    let run = run.ok_or_else(|| io::Error::other("missing run response"))?;
+    assert_eq!(run["result"]["cancelled"], true, "{run}");
+    assert_eq!(run["result"]["summary"]["passed"], 0, "{run}");
+    assert!(
+        finished.exists(),
+        "worker was killed mid-listen instead of letting debugpy.listen() finish"
+    );
+    assert!(session.close_and_wait()?.success());
+    Ok(())
+}

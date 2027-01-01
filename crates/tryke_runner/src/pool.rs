@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Result, anyhow};
 use log::{LevelFilter, warn};
 
 use tokio::sync::{mpsc, oneshot};
@@ -22,6 +22,9 @@ use crate::worker::{Worker, WorkerConfig, WorkerCtrl, WorkerMsg};
 const WORKER_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Covers interpreter startup plus debugpy, which starts a process of its own.
 const DEBUGGER_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time to let an in-flight `debugpy.listen()` finish connecting to its
+/// daemonized adapter after cancellation, so killing the worker disconnects it.
+const DEBUGGER_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
@@ -186,23 +189,68 @@ impl WorkerPool {
     /// Start a separate one-worker pool that a debugger can attach to.
     ///
     /// The pool runs its units one at a time in the debugged process. The first
-    /// one waits, without a time limit, until a debugger attaches.
+    /// one waits, without a time limit, until a debugger attaches. Returns
+    /// `Ok(None)` if `cancel` fires before the debugger is ready.
     ///
     /// # Errors
     ///
     /// Returns an error if the worker or debugpy cannot start.
-    pub async fn spawn_debug(&self) -> Result<(Self, DebuggerAddress)> {
+    pub async fn spawn_debug(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(Self, DebuggerAddress)>> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let pool = Self::start(1, self.config.clone());
         let (ack_tx, ack_rx) = oneshot::channel();
         if let Some(ctrl_tx) = pool.ctrl_txs.first() {
             // A departed worker drops `ack_tx`, which `ack_rx` reports below.
-            let _ = ctrl_tx.send(WorkerCtrl::StartDebugger(ack_tx));
+            let _ = ctrl_tx.send(WorkerCtrl::StartDebugger {
+                cancel: cancel.clone(),
+                ack: ack_tx,
+            });
         }
-        let address = tokio::time::timeout(DEBUGGER_START_TIMEOUT, ack_rx)
-            .await
-            .with_context(|| format!("no answer within {DEBUGGER_START_TIMEOUT:?}"))?
-            .context("worker task exited")??;
-        Ok((pool, address))
+
+        let deadline = tokio::time::Instant::now() + DEBUGGER_START_TIMEOUT;
+        tokio::pin!(ack_rx);
+
+        let outcome = tokio::select! {
+            biased;
+            result = tokio::time::timeout_at(deadline, &mut ack_rx) => Some(result),
+            () = cancel.cancelled() => None,
+        };
+
+        let Some(result) = outcome else {
+            // If `debugpy.listen()` already spawned its daemonized adapter,
+            // killing the worker before pydevd connects leaves the adapter
+            // waiting indefinitely on its listening sockets. Let startup finish
+            // briefly so shutting down the worker disconnects it cleanly.
+            let _ = tokio::time::timeout(DEBUGGER_CANCEL_GRACE, ack_rx).await;
+            let _ = pool.shutdown().await;
+            return Ok(None);
+        };
+
+        let address = match result {
+            Ok(Ok(Ok(Some(address)))) => address,
+            Ok(Ok(Ok(None))) => {
+                let _ = pool.shutdown().await;
+                return Ok(None);
+            }
+            Ok(Ok(Err(error))) => {
+                let _ = pool.shutdown().await;
+                return Err(error);
+            }
+            Ok(Err(_)) => {
+                let _ = pool.shutdown().await;
+                return Err(anyhow!("worker task exited"));
+            }
+            Err(_) => {
+                let _ = pool.shutdown().await;
+                return Err(anyhow!("no answer within {DEBUGGER_START_TIMEOUT:?}"));
+            }
+        };
+        Ok(Some((pool, address)))
     }
 
     fn start(size: usize, config: WorkerConfig) -> Self {

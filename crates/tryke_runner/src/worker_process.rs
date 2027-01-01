@@ -5,15 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use log::{debug, trace};
+use log::{Level, debug, log_enabled, trace};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio_util::task::AbortOnDropHandle;
 use tryke_types::{TestItem, TestResult, convert_wire_result};
 
 use crate::protocol::{
-    FinalizeHooksParams, RPCRequest, RPCRequestMethod, RPCResponse, RegisterHooksParams,
-    RunDoctestParams, RunTestParams, RunTestResultWire,
+    DebuggerAddress, FinalizeHooksParams, RPCRequest, RPCRequestMethod, RPCResponse,
+    RegisterHooksParams, RunDoctestParams, RunTestParams, RunTestResultWire,
 };
 
 /// Cap on retained worker-stderr bytes. Beyond this we keep the most recent
@@ -264,6 +264,14 @@ impl WorkerProcess {
         }
     }
 
+    /// Make the worker accept a debugger. Its next test waits for one to attach.
+    ///
+    /// # Errors
+    /// Returns an error if debugpy is not installed or cannot start.
+    pub async fn start_debugger(&mut self) -> Result<DebuggerAddress> {
+        self.call(RPCRequestMethod::StartDebugger, None).await
+    }
+
     /// Snapshot the buffered worker stderr and clear the buffer.
     ///
     /// Called on the error path when the worker is about to be
@@ -283,10 +291,7 @@ impl WorkerProcess {
         // stderr pipe which gives the drainer its EOF. Idempotent on a
         // process that has already exited.
         let _ = self.child.start_kill();
-        if let Some(handle) = self.stderr_drainer.take() {
-            // A timeout drops the handle, which aborts the drainer.
-            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
-        }
+        finish_draining(self.stderr_drainer.take()).await;
         let bytes: Vec<u8> = {
             let mut g = self
                 .stderr_buf
@@ -307,7 +312,7 @@ impl WorkerProcess {
             mut child,
             stdin,
             mut stdout,
-            stderr_drainer: _stderr_drainer,
+            stderr_drainer,
             ..
         } = self;
 
@@ -330,10 +335,17 @@ impl WorkerProcess {
         }
 
         let _ = child.kill().await;
+        if log_enabled!(Level::Debug) {
+            finish_draining(stderr_drainer).await;
+        }
     }
 
     pub async fn shutdown(&mut self) {
         let _ = self.child.kill().await;
+        // The last lines matter only if they are logged.
+        if log_enabled!(Level::Debug) {
+            finish_draining(self.stderr_drainer.take()).await;
+        }
         // Killing the child closes stderr; the drainer will see EOF and
         // exit on its own — but dropping its abort-on-drop handle is the
         // explicit, immediate signal that we're done with it, and prevents
@@ -362,6 +374,8 @@ fn send_interrupt(_child: &Child) -> bool {
 
 /// Spawn a tokio task that continuously reads `stderr` into `buf` until
 /// EOF or a read error, capping the buffer at `STDERR_RETAIN_BYTES`.
+/// At debug level it also logs each line, because the buffer is otherwise
+/// only shown when a worker fails.
 /// The task is aborted when the returned handle is dropped.
 fn spawn_stderr_drainer(
     stderr: tokio::process::ChildStderr,
@@ -370,17 +384,52 @@ fn spawn_stderr_drainer(
     AbortOnDropHandle::new(tokio::spawn(async move {
         let mut reader = stderr;
         let mut chunk = [0u8; 8192];
+        let mut unlogged = Vec::new();
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) => break,
-                Ok(n) => append_stderr(&buf, &chunk[..n]),
+                Ok(n) => {
+                    append_stderr(&buf, &chunk[..n]);
+                    if log_enabled!(Level::Debug) {
+                        unlogged.extend_from_slice(&chunk[..n]);
+                        for line in take_lines(&mut unlogged) {
+                            debug!("Worker stderr: {line}");
+                        }
+                    }
+                }
                 Err(e) => {
                     trace!("Stderr drainer: read error: {e}");
                     break;
                 }
             }
         }
+        if !unlogged.is_empty() {
+            debug!("Worker stderr: {}", String::from_utf8_lossy(&unlogged));
+        }
     }))
+}
+
+/// Wait briefly for the drainer of an exited worker to reach EOF. A process that
+/// the worker started may hold the pipe open, so this gives up and aborts it.
+async fn finish_draining(drainer: Option<AbortOnDropHandle<()>>) {
+    if let Some(drainer) = drainer {
+        let _ = tokio::time::timeout(Duration::from_millis(500), drainer).await;
+    }
+}
+
+/// Remove the complete lines from `pending` and return them without their line
+/// endings. An unfinished line stays, unless it reaches `STDERR_RETAIN_BYTES`.
+fn take_lines(pending: &mut Vec<u8>) -> Vec<String> {
+    let end = match pending.iter().rposition(|&byte| byte == b'\n') {
+        Some(newline) => newline + 1,
+        None if pending.len() >= STDERR_RETAIN_BYTES => pending.len(),
+        None => return Vec::new(),
+    };
+    let complete: Vec<u8> = pending.drain(..end).collect();
+    String::from_utf8_lossy(&complete)
+        .lines()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Append `data` to `buf`, capping it at `STDERR_RETAIN_BYTES` by
@@ -452,6 +501,23 @@ mod tests {
             expected_assertions: vec![],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn take_lines_keeps_an_unfinished_line() {
+        let mut pending = b"one\r\ntwo\nthr".to_vec();
+        assert_eq!(take_lines(&mut pending), ["one", "two"]);
+        assert!(take_lines(&mut pending).is_empty());
+        pending.extend_from_slice(b"ee\n");
+        assert_eq!(take_lines(&mut pending), ["three"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn take_lines_gives_up_on_an_endless_line() {
+        let mut pending = vec![b'x'; STDERR_RETAIN_BYTES];
+        assert_eq!(take_lines(&mut pending).len(), 1);
+        assert!(pending.is_empty());
     }
 
     #[test]

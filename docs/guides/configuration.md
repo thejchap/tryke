@@ -139,7 +139,7 @@ Tryke resolves one user-facing log level and applies it to Rust logging, reporte
 2. The CLI flag (`-v` / `-q`).
 3. Default `warn`.
 
-This level drives reporter diagnostics and is passed to Python workers as `TRYKE_LOG`. Python's standard library has no trace level, so workers map `trace` to `debug`.
+This level drives reporter diagnostics and is passed to Python workers as `TRYKE_LOG`. Python's standard library has no trace level, so workers map `trace` to `debug`. Worker logs are shown at `debug` and `trace`; at quieter levels, worker stderr appears only when a worker fails.
 
 The resolved level is also the default Rust filter. If `RUST_LOG` is set, it overrides that filter for Rust logging only; reporter and worker verbosity continue to use the resolved Tryke level.
 

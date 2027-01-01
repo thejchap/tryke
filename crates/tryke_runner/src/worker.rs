@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tryke_types::{TestOutcome, TestResult};
 
-use crate::protocol::RegisterHooksParams;
+use crate::protocol::{DebuggerAddress, RegisterHooksParams};
 use crate::schedule::WorkUnit;
 use crate::worker_process::WorkerProcess;
 
@@ -16,15 +16,27 @@ const ABORT_CLEANUP_LIMIT: Duration = Duration::from_secs(2);
 
 const WORKER_UNAVAILABLE: &str = "Worker unavailable (spawn or hook replay failed)";
 
+/// How to start a worker's Python process.
+#[derive(Clone)]
+pub(crate) struct WorkerConfig {
+    pub(crate) python_bin: String,
+    pub(crate) python_path: Vec<PathBuf>,
+    pub(crate) root: PathBuf,
+    pub(crate) log_level: LevelFilter,
+    pub(crate) pdb: bool,
+}
+
+const DEBUGGED_PROCESS_EXITED: &str = "Not run because the debugged process exited";
+
 /// One logical worker slot, which may replace its Python subprocess after a
 /// crash, cancellation, or restart.
 pub(crate) struct Worker {
-    python_bin: String,
-    python_path: Vec<PathBuf>,
-    root: PathBuf,
-    log_level: LevelFilter,
-    pdb: bool,
+    config: WorkerConfig,
     process: Option<WorkerProcess>,
+    /// A debugger is attached to one process only, so a debugged worker must
+    /// not replace it: later tests would skip breakpoints without a word, and
+    /// `breakpoint()` would block on the RPC pipe.
+    debugged: bool,
     /// Most recent spawn or hook-replay failure, captured so
     /// `run_single_test` can surface the real reason (and any worker
     /// stderr) instead of the opaque "worker unavailable" placeholder.
@@ -53,6 +65,10 @@ enum UnitExit {
 pub(crate) enum WorkerCtrl {
     Ping(oneshot::Sender<Result<()>>),
     Restart(oneshot::Sender<Result<()>>),
+    StartDebugger {
+        cancel: CancellationToken,
+        ack: oneshot::Sender<Result<Option<DebuggerAddress>>>,
+    },
 }
 
 fn format_worker_failure(prefix: &str, error: &dyn std::fmt::Display, stderr: &str) -> String {
@@ -66,38 +82,25 @@ fn format_worker_failure(prefix: &str, error: &dyn std::fmt::Display, stderr: &s
 }
 
 impl Worker {
-    pub(crate) fn new(
-        python_bin: String,
-        python_path: Vec<PathBuf>,
-        root: PathBuf,
-        log_level: LevelFilter,
-        pdb: bool,
-    ) -> Self {
+    pub(crate) fn new(config: WorkerConfig) -> Self {
         Self {
-            python_bin,
-            python_path,
-            root,
-            log_level,
-            pdb,
+            config,
             process: None,
+            debugged: false,
             last_failure: None,
         }
     }
 
     async fn spawn_process(&self) -> Result<WorkerProcess> {
-        let path_refs = self
-            .python_path
-            .iter()
-            .map(PathBuf::as_path)
-            .collect::<Vec<_>>();
-        WorkerProcess::spawn(
-            &self.python_bin,
-            &path_refs,
-            &self.root,
-            self.log_level,
-            self.pdb,
-        )
-        .await
+        let WorkerConfig {
+            python_bin,
+            python_path,
+            root,
+            log_level,
+            pdb,
+        } = &self.config;
+        let path_refs = python_path.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+        WorkerProcess::spawn(python_bin, &path_refs, root, *log_level, *pdb).await
     }
 
     /// Ensure a Python process is live, replaying only the active unit's hook
@@ -110,6 +113,11 @@ impl Worker {
             return self.process.as_mut();
         }
 
+        if self.debugged {
+            self.last_failure = Some(DEBUGGED_PROCESS_EXITED.into());
+            return None;
+        }
+
         trace!("Worker: spawning process");
 
         let mut process = match self.spawn_process().await {
@@ -118,7 +126,7 @@ impl Worker {
                 let message = format_worker_failure(
                     &format!(
                         "Failed to spawn Python worker ({} -m tryke.worker)",
-                        self.python_bin
+                        self.config.python_bin
                     ),
                     &error,
                     "",
@@ -298,18 +306,57 @@ impl Worker {
             return Err(anyhow!(message));
         };
 
-        let Err(error) = process.ping().await else {
-            return Ok(());
+        match process.ping().await {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.discard_failed("Worker ping failed", &error).await),
+        }
+    }
+
+    /// Discard a process that failed an RPC. The returned error includes the
+    /// process's stderr, which often holds the real reason.
+    async fn discard_failed(&mut self, prefix: &str, error: &anyhow::Error) -> anyhow::Error {
+        let stderr_output = match self.process.take() {
+            Some(mut process) => process.drain_stderr().await,
+            None => String::new(),
         };
-        let stderr_output = process.drain_stderr().await;
-        let message = format_worker_failure("Worker ping failed", &error, &stderr_output);
+        let message = format_worker_failure(prefix, error, &stderr_output);
 
         debug!("Worker: {message}");
 
         self.last_failure = Some(message.clone());
-        self.process = None;
 
-        Err(anyhow!(message))
+        anyhow!(message)
+    }
+
+    /// Start a process that a debugger can attach to.
+    async fn start_debugger(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<DebuggerAddress>> {
+        let warmed = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            result = self.warm_process() => Some(result),
+        };
+        let Some(warmed) = warmed else {
+            self.reset_process().await;
+            return Ok(None);
+        };
+        warmed?;
+        if cancel.is_cancelled() {
+            self.reset_process().await;
+            return Ok(None);
+        }
+        let Some(process) = self.process.as_mut() else {
+            return Err(anyhow!(WORKER_UNAVAILABLE));
+        };
+        match process.start_debugger().await {
+            Ok(address) => {
+                self.debugged = true;
+                Ok(Some(address))
+            }
+            Err(error) => Err(self.discard_failed("Worker error", &error).await),
+        }
     }
 
     async fn handle_control(&mut self, ctrl: WorkerCtrl) {
@@ -338,6 +385,10 @@ impl Worker {
                 trace!("Worker: restart");
                 self.reset_process().await;
                 let _ = ack_tx.send(Ok(()));
+            }
+            WorkerCtrl::StartDebugger { cancel, ack } => {
+                trace!("Worker: start debugger");
+                let _ = ack.send(self.start_debugger(&cancel).await);
             }
         }
     }
@@ -474,16 +525,16 @@ while not (root / 'worker-release').exists() and time.monotonic() < deadline:
     }
 
     fn test_worker(project: &TestProject) -> Worker {
-        Worker::new(
-            python_bin(),
-            vec![
+        Worker::new(WorkerConfig {
+            python_bin: python_bin(),
+            python_path: vec![
                 project.root().to_path_buf(),
                 workspace_root().join("python"),
             ],
-            project.root().to_path_buf(),
-            LevelFilter::Off,
-            false,
-        )
+            root: project.root().to_path_buf(),
+            log_level: LevelFilter::Off,
+            pdb: false,
+        })
     }
 
     fn started_pid(project: &TestProject) -> Option<u32> {

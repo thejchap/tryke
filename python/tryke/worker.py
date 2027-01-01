@@ -18,6 +18,11 @@ Supported methods:
 - `finalize_hooks {module}` → `null`
 - `run_test    {module, function, xfail?, groups?}` → tagged outcome dict
 - `run_doctest {module, object_path}` → tagged outcome dict
+- `start_debugger` → `{host, port, pid}`
+
+`start_debugger` makes this worker accept one debugger over TCP. The next
+`run_test` or `run_doctest` then waits for a debugger to attach before it
+imports the test module, so breakpoints in import-time code also work.
 
 The wire format mirrors `crates/tryke_runner/src/protocol.rs`. The
 result TypedDicts live in :mod:`tryke.runner` and are shared with the
@@ -106,20 +111,37 @@ if TYPE_CHECKING:
     from types import FrameType, ModuleType
     from typing import TextIO
 
+    from tryke.debugger import Debugger
     from tryke.hooks import HookExecutor
 
 _log = logging.getLogger("tryke.worker")
 
 _PDB_FLAG = "--pdb"
 
-type _DispatchResult = TestResult | str | None
+
+class DebuggerAddress(TypedDict):
+    """Where a debugger can attach to this worker."""
+
+    host: str
+    port: int
+    pid: int
+
+
+type _DispatchResult = TestResult | DebuggerAddress | str | None
 
 
 class _InvalidParamsError(Exception):
     """Missing or invalid JSON-RPC method parameter."""
 
 
-_Method = Literal["ping", "register_hooks", "finalize_hooks", "run_test", "run_doctest"]
+_Method = Literal[
+    "ping",
+    "register_hooks",
+    "finalize_hooks",
+    "run_test",
+    "run_doctest",
+    "start_debugger",
+]
 """Tryke RPC methods"""
 
 _JSONRPCErrorCode = Literal[-32700, -32600, -32601, -32602, -32603]
@@ -170,6 +192,7 @@ class Worker:
         # Hook executors cached per module.
         self._executors: dict[str, HookExecutor] = {}
         self._running_test = False
+        self._debugger: Debugger | None = None
         # Set by an interrupt that arrived while no test could receive it.
         self._interrupted = False
 
@@ -183,6 +206,10 @@ class Worker:
 
     def on_interrupt(self, _signum: int, _frame: FrameType | None) -> None:
         """Interrupt the running test, but let fixture teardown finish."""
+        # Code paused at a breakpoint would stay paused, or pause again on its next
+        # line, so fixture teardown can only finish without the debugger.
+        if self._debugger is not None:
+            self._debugger.detach()
         if self._running_test and not any(
             executor.tearing_down for executor in self._executors.values()
         ):
@@ -191,6 +218,8 @@ class Worker:
 
     def _finalize_all(self) -> None:
         """Tear down fixtures left over from a unit that did not finish."""
+        if self._debugger is not None and self._debugger.detached:
+            _log.debug("Debugger detached by an interrupt; finishing fixture teardown")
         for module_name, executor in self._executors.items():
             try:
                 executor.finalize()
@@ -229,20 +258,7 @@ class Worker:
                 if self._interrupted:
                     return
                 try:
-                    result = self._dispatch(method, params)
-                except SystemExit as exc:
-                    # Since Python 3.14, quitting pdb exits the interpreter.
-                    # Fail the test instead, as older versions do.
-                    if not (self._interactive and self._running_test):
-                        raise
-                    result = failed(
-                        0,
-                        f"{type(exc).__name__}: {exc}",
-                        traceback.format_exc(),
-                        [],
-                        "",
-                        "",
-                    )
+                    result = self._call(method, params)
                 finally:
                     self._running_test = False
                 self._write(
@@ -276,6 +292,26 @@ class Worker:
                         },
                     }
                 )
+
+    def _call(self, method: _Method, params: dict[str, object]) -> _DispatchResult:
+        """Dispatch a request, with the handling that debugged tests need."""
+        if self._running_test and self._debugger is not None:
+            self._debugger.ensure_attached()
+        try:
+            return self._dispatch(method, params)
+        except SystemExit as exc:
+            # Since Python 3.14, quitting pdb exits the interpreter. Fail the
+            # test instead, as older versions do.
+            if not (self._interactive and self._running_test):
+                raise
+            return failed(
+                0,
+                f"{type(exc).__name__}: {exc}",
+                traceback.format_exc(),
+                [],
+                "",
+                "",
+            )
 
     def _write(self, obj: _JSONRPCResponse) -> None:
         self._output.write(json.dumps(obj) + "\n")
@@ -316,6 +352,8 @@ class Worker:
                 return self._finalize_hooks(
                     self._require_str(params, "module", method),
                 )
+            case "start_debugger":
+                return self._start_debugger()
             case "run_test":
                 xfail_raw = params.get("xfail")
                 raw_groups = params.get("groups", [])
@@ -337,6 +375,14 @@ class Worker:
                     str(params.get("object_path", "")),
                 )
         assert_never(method)
+
+    def _start_debugger(self) -> DebuggerAddress:
+        # Slow to import, so only debug runs may pay for it.
+        from tryke.debugger import Debugger  # noqa: PLC0415
+
+        debugger = Debugger()
+        self._debugger = debugger
+        return {"host": debugger.host, "port": debugger.port, "pid": os.getpid()}
 
     def _get_module(self, module_name: str) -> ModuleType:
         if self._interactive and module_name not in self._modules:

@@ -4,7 +4,7 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{Arc, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -19,15 +19,17 @@ use tokio::{
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tryke_discovery::SchedulingHistory;
+use tryke_runner::protocol::DebuggerAddress;
 use tryke_runner::{DistMode, ScheduleOptions, WorkerPool, WorkerRun, plan_work_units};
 use tryke_types::filter::TestFilter;
-use tryke_types::{RunSummary, TestItem, TestOutcome};
+use tryke_types::{HookItem, RunSummary, TestItem, TestOutcome};
 
 use crate::protocol::{
-    CancelParams, CancelResponse, Capabilities, DidChangeParams, DiscoverCompleteParams,
-    ErrorResponse, INVALID_PARAMS, INVALID_REQUEST, InitializeResponse, METHOD_NOT_FOUND,
-    Notification, NotificationMethod, PARSE_ERROR, Request, RequestMethod, Response,
-    RunCompleteParams, RunParams, RunResponse, RunStartParams, TestCompleteParams,
+    CancelParams, CancelResponse, Capabilities, DEBUGGER_FAILED, DebugAdapter, DebugReadyParams,
+    DidChangeParams, DiscoverCompleteParams, ErrorResponse, INVALID_PARAMS, INVALID_REQUEST,
+    InitializeResponse, METHOD_NOT_FOUND, Notification, NotificationMethod, PARSE_ERROR, Request,
+    RequestMethod, Response, RunCompleteParams, RunParams, RunResponse, RunStartParams,
+    TestCompleteParams,
 };
 
 pub(crate) struct RunRequest {
@@ -37,18 +39,27 @@ pub(crate) struct RunRequest {
     active: ActiveRun,
 }
 
-/// Cancellation tokens of the queued and running runs, by run ID.
+struct RunState {
+    cancel: CancellationToken,
+    debug: bool,
+}
+
+/// The queued and running runs, by run ID.
 #[derive(Clone, Default)]
-pub(crate) struct ActiveRuns(Arc<std::sync::Mutex<HashMap<String, CancellationToken>>>);
+pub(crate) struct ActiveRuns(Arc<std::sync::Mutex<HashMap<String, RunState>>>);
 
 impl ActiveRuns {
     /// Registers a run, or returns `None` if its ID is already in use.
-    fn register(&self, run_id: &str) -> Option<ActiveRun> {
+    fn register(&self, run_id: &str, debug: bool) -> Option<ActiveRun> {
         let mut runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Entry::Vacant(entry) = runs.entry(run_id.to_owned()) else {
             return None;
         };
-        let cancel = entry.insert(CancellationToken::new()).clone();
+        let cancel = CancellationToken::new();
+        entry.insert(RunState {
+            cancel: cancel.clone(),
+            debug,
+        });
         Some(ActiveRun {
             run_id: run_id.to_owned(),
             cancel,
@@ -59,7 +70,15 @@ impl ActiveRuns {
     /// Requests cancellation and returns whether the run was active.
     fn cancel(&self, run_id: &str) -> bool {
         let runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        runs.get(run_id).map(CancellationToken::cancel).is_some()
+        runs.get(run_id).map(|run| run.cancel.cancel()).is_some()
+    }
+
+    /// Cancels every debug run, because nobody is left to attach or resume.
+    fn cancel_debug_runs(&self) {
+        let runs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for run in runs.values().filter(|run| run.debug) {
+            run.cancel.cancel();
+        }
     }
 }
 
@@ -146,17 +165,18 @@ impl RunDispatcher {
             // The client may reuse the run ID once it has the response.
             drop(request.active);
 
-            let run = match result {
-                Ok(run) => run,
-                Err(error) => {
+            let response = match result {
+                Ok(run) => Response::new(request.id, run).into_json_line(),
+                Err(RunError::Debugger(error)) => {
+                    let message = format!("Failed to start the debugger: {error:#}");
+                    ErrorResponse::new(Some(request.id), DEBUGGER_FAILED, message).into_json_line()
+                }
+                Err(RunError::Fatal(error)) => {
                     dispatch_result = Err(error);
                     break;
                 }
             };
-
-            let response = Response::new(request.id, run)
-                .into_json_line()
-                .context("Failed to serialize run response");
+            let response = response.context("Failed to serialize run response");
 
             let response = match response {
                 Ok(response) => response,
@@ -362,7 +382,10 @@ where
         };
 
         if input_closed {
-            // Closing input ends the session but does not withdraw accepted
+            // A debug run waits for the client's debugger without a time limit,
+            // so without the client it might never end.
+            active_runs.cancel_debug_runs();
+            // Closing input ends the session but does not withdraw other
             // runs. Dropping these senders lets the dispatcher drain its
             // queue; the writer then stops once every sender is gone, after
             // flushing what the remaining runs produced.
@@ -568,6 +591,136 @@ async fn stream_results(
     }
 }
 
+fn count_files(tests: &[TestItem]) -> usize {
+    tests
+        .iter()
+        .filter_map(|test| test.file_path.as_ref())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// Why an accepted run has no results.
+enum RunError {
+    /// The debugger could not start. The server can continue with other runs.
+    Debugger(anyhow::Error),
+    /// The session cannot continue.
+    Fatal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for RunError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<NotificationError> for RunError {
+    fn from(error: NotificationError) -> Self {
+        Self::Fatal(error.into())
+    }
+}
+
+struct PreparedRun {
+    selection: Selection,
+    /// Set if this run needs a debugger. Other runs use the shared workers.
+    debugger: Option<(WorkerPool, DebuggerAddress)>,
+    cancelled: bool,
+}
+
+/// Selects the tests of a run and gets new processes ready for them.
+async fn prepare_run(
+    params: &RunParams,
+    filter: &TestFilter,
+    discoverer: &tokio::sync::Mutex<tryke_discovery::Discoverer>,
+    pool: &WorkerPool,
+    cancel: &CancellationToken,
+) -> Result<PreparedRun, RunError> {
+    let mut debugger = None;
+    let (mut selection, cancelled) = if params.debug {
+        // Selecting first avoids starting debugpy with nothing to debug. The
+        // shared workers can stay as they are until the next normal run.
+        let selection = select_run(discoverer, params, filter).await;
+        let mut cancelled = cancel.is_cancelled();
+        if !cancelled && !selection.tests.is_empty() {
+            match pool.spawn_debug(cancel).await {
+                Ok(Some(started)) => debugger = Some(started),
+                Ok(None) => cancelled = true,
+                Err(error) => return Err(RunError::Debugger(error)),
+            }
+        }
+        (selection, cancelled)
+    } else {
+        // Every server run must execute against current source. A worker that
+        // cannot be restarted is still holding the previous interpreter, so fail
+        // the run rather than reporting stale results as fresh ones.
+        let restarted = cancel.run_until_cancelled(pool.restart_workers()).await;
+        let cancelled = restarted.is_none();
+        restarted
+            .unwrap_or(Ok(()))
+            .context("Failed to restart workers before run")?;
+        (select_run(discoverer, params, filter).await, cancelled)
+    };
+    // A run cancelled before it started still reports itself, with no tests, so
+    // clients see the same notifications for every accepted run.
+    if cancelled {
+        selection.tests.clear();
+    }
+    Ok(PreparedRun {
+        selection,
+        debugger,
+        cancelled,
+    })
+}
+
+struct Selection {
+    tests: Vec<TestItem>,
+    hooks: Vec<HookItem>,
+    duration: Duration,
+}
+
+async fn select_run(
+    discoverer: &tokio::sync::Mutex<tryke_discovery::Discoverer>,
+    params: &RunParams,
+    filter: &TestFilter,
+) -> Selection {
+    let start = Instant::now();
+    let (all_tests, hooks) = {
+        let guard = discoverer.lock().await;
+        (guard.tests(), guard.hooks())
+    };
+    let tests = select_tests(params.tests.as_deref(), filter, all_tests);
+    Selection {
+        tests,
+        hooks,
+        duration: start.elapsed(),
+    }
+}
+
+/// The run already has its results, so a failed cleanup must not change them.
+async fn stop_debug_pool(debug_pool: WorkerPool) {
+    if let Err(error) = debug_pool.shutdown().await {
+        log::warn!("Failed to stop the debug worker: {error:#}");
+    }
+}
+
+async fn send_debug_ready(
+    outbound_tx: &mpsc::Sender<Bytes>,
+    run_id: &str,
+    address: &DebuggerAddress,
+) -> Result<(), NotificationError> {
+    send_notification(
+        outbound_tx,
+        NotificationMethod::DebugReady,
+        DebugReadyParams {
+            run_id: run_id.to_owned(),
+            adapter: DebugAdapter::Debugpy,
+            host: address.host.clone(),
+            port: address.port,
+            pid: address.pid,
+        },
+    )
+    .await
+}
+
 async fn execute_run(
     run_params: RunParams,
     filter: &TestFilter,
@@ -576,35 +729,20 @@ async fn execute_run(
     pool: &WorkerPool,
     history: &mut SchedulingHistory,
     cancel: &CancellationToken,
-) -> anyhow::Result<RunResponse> {
+) -> Result<RunResponse, RunError> {
     let run_id = run_params.run_id.clone();
-    // Every server run must execute against current source. A worker that
-    // cannot be restarted is still holding the previous interpreter, so fail
-    // the run rather than reporting stale results as fresh ones.
-    let restarted = cancel.run_until_cancelled(pool.restart_workers()).await;
-    let mut cancelled = restarted.is_none();
-    restarted
-        .unwrap_or(Ok(()))
-        .context("Failed to restart workers before run")?;
-    let discovery_start = Instant::now();
-    let (all_tests, hooks) = {
-        let guard = discoverer.lock().await;
-        (guard.tests(), guard.hooks())
-    };
-    // A run cancelled before it started still reports itself, with no tests, so
-    // clients see the same notifications for every accepted run.
-    let tests = if cancelled {
-        Vec::new()
-    } else {
-        select_tests(run_params.tests.as_deref(), filter, all_tests)
-    };
-    let discovery_duration = discovery_start.elapsed();
+    let PreparedRun {
+        selection,
+        debugger,
+        mut cancelled,
+    } = prepare_run(&run_params, filter, discoverer, pool, cancel).await?;
+    let Selection {
+        tests,
+        hooks,
+        duration: discovery_duration,
+    } = selection;
 
-    let file_count = tests
-        .iter()
-        .filter_map(|t| t.file_path.as_ref())
-        .collect::<HashSet<_>>()
-        .len();
+    let file_count = count_files(&tests);
 
     let start_time = chrono::Local::now().format("%H:%M:%S").to_string();
 
@@ -617,6 +755,10 @@ async fn execute_run(
         },
     )
     .await?;
+
+    if let Some((_, address)) = &debugger {
+        send_debug_ready(outbound_tx, &run_id, address).await?;
+    }
 
     let test_start = Instant::now();
     // Server uses test-level distribution by default.
@@ -632,7 +774,15 @@ async fn execute_run(
     for warning in &partition.warnings {
         log::warn!("{}", warning.message);
     }
-    let mut stream = pool.submit(partition.units)?;
+    // Time spent at a breakpoint would distort later schedules.
+    let mut debug_history = SchedulingHistory::default();
+    let history = if run_params.debug {
+        &mut debug_history
+    } else {
+        history
+    };
+    let run_pool = debugger.as_ref().map_or(pool, |(debug_pool, _)| debug_pool);
+    let mut stream = run_pool.submit(partition.units)?;
     let mut summary = RunSummary::default();
     cancelled |= stream_results(
         &mut stream,
@@ -643,6 +793,9 @@ async fn execute_run(
         &mut summary,
     )
     .await?;
+    if let Some((debug_pool, _)) = debugger {
+        stop_debug_pool(debug_pool).await;
+    }
 
     let test_duration = test_start.elapsed();
     let summary = RunSummary {
@@ -715,7 +868,10 @@ pub(crate) async fn handle_request(
             id,
             InitializeResponse {
                 version: env!("CARGO_PKG_VERSION"),
-                capabilities: Capabilities { cancel: true },
+                capabilities: Capabilities {
+                    cancel: true,
+                    debug: true,
+                },
             },
         )
         .into_json_line()?,
@@ -803,7 +959,7 @@ async fn handle_run(
         Ok(filter) => filter,
         Err(error) => return invalid(id, format!("invalid params for 'run': {error}")),
     };
-    let Some(active) = active_runs.register(&params.run_id) else {
+    let Some(active) = active_runs.register(&params.run_id, params.debug) else {
         return invalid(id, format!("run_id already in use: {}", params.run_id));
     };
     run_tx
@@ -874,7 +1030,6 @@ mod tests {
         pin::Pin,
         sync::Arc,
         task::{Context, Poll},
-        time::Duration,
     };
 
     use bytes::Bytes;
@@ -987,7 +1142,8 @@ mod tests {
             &mut SchedulingHistory::default(),
             &request.active.cancel,
         )
-        .await?;
+        .await
+        .map_err(|(RunError::Debugger(error) | RunError::Fatal(error))| error)?;
         Ok(Some(Response::new(request.id, run).into_json_line()?))
     }
 

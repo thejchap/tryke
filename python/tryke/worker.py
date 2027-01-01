@@ -569,8 +569,8 @@ def _configure_logging_from_env() -> None:
     # Map TRACE to DEBUG since stdlib logging has no TRACE level.
     if level_name == "TRACE":
         level_name = "DEBUG"
-    level = logging.getLevelName(level_name)
-    if not isinstance(level, int):
+    level = logging.getLevelNamesMapping().get(level_name)
+    if level is None:
         return
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(

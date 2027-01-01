@@ -93,7 +93,7 @@ jobs:
       - run: uv sync --locked
       - run: rustup show
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.91.7
+      - uses: taiki-e/install-action@v2.91.12
         with:
           tool: nextest
       - run: cargo build --verbose
@@ -168,7 +168,7 @@ jobs:
       - run: uv sync --locked
       - run: rustup show
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: taiki-e/install-action@v2.91.7
+      - uses: taiki-e/install-action@v2.91.12
         with:
           tool: nextest
       - run: uv run cargo nextest run --profile fuzz --workspace --all-features

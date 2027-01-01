@@ -9,6 +9,7 @@ returns a typed result dict that the Rust reporter can deserialize.
 
 from __future__ import annotations
 
+import bdb
 import contextlib
 import io
 import sys
@@ -495,7 +496,8 @@ def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915
             ms = int((time.monotonic() - start) * 1000)
             out = stdout_buf.getvalue()
             err = stderr_buf.getvalue()
-            if is_xfail:
+            # Quitting the debugger is not the failure an xfail test expects.
+            if is_xfail and not isinstance(exc, bdb.BdbQuit):
                 return xfailed(ms, xfail_reason, out, err)
             return failed(
                 ms,

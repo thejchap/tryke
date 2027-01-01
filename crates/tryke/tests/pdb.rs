@@ -192,6 +192,54 @@ fn quitting_the_debugger_fails_only_that_test() -> TestReturn {
 }
 
 #[test]
+fn fail_fast_stops_before_the_next_breakpoint() -> TestReturn {
+    let project = TestProject::with_files([(
+        "test_debug.py",
+        r"from tryke import test
+
+
+@test
+def first():
+    breakpoint()
+
+
+@test
+def second():
+    breakpoint()
+",
+    )])?;
+    // One work unit holds both tests, so the worker could start the second one
+    // before the first failure is counted.
+    let output = debug(&project, &[("(Pdb) ", "q\ny\n")], &["-x", "--dist", "file"])?;
+    let text = stdout(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(text.matches("(Pdb) ").count(), 1, "{text}");
+    assert!(text.contains("1 failed"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn quitting_the_debugger_fails_an_xfail_test() -> TestReturn {
+    let project = TestProject::with_files([(
+        "test_debug.py",
+        r#"from tryke import test
+
+
+@test.xfail("known bug")
+def expected_to_fail():
+    breakpoint()
+"#,
+    )])?;
+    let output = debug(&project, &[("(Pdb) ", "q\ny\n")], &[])?;
+    let text = stdout(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("1 failed"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn quitting_the_debugger_skips_the_rest_of_a_doctest() -> TestReturn {
     let project = TestProject::with_files([(
         "test_debug.py",

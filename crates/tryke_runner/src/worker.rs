@@ -1,9 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use log::{LevelFilter, debug, trace};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tryke_types::{TestOutcome, TestResult};
 
@@ -53,6 +54,9 @@ pub(crate) enum WorkerMsg {
         cancel: CancellationToken,
         /// Stops the run mid-test, then discards the interpreter.
         abort: CancellationToken,
+        /// When set, each test takes one permit before it starts. The run
+        /// adds them as its results are consumed.
+        turns: Option<Arc<Semaphore>>,
     },
 }
 
@@ -268,12 +272,25 @@ impl Worker {
         unit: WorkUnit,
         result_tx: mpsc::UnboundedSender<TestResult>,
         cancel: &CancellationToken,
+        turns: Option<&Semaphore>,
     ) {
         let registrations = Self::registrations_for_unit(&unit);
 
         self.prepare_unit(&registrations).await;
 
         for test in unit.tests {
+            if let Some(turns) = turns {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    permit = turns.acquire() => {
+                        if let Ok(permit) = permit {
+                            permit.forget();
+                        }
+                    }
+                }
+            }
+
             // A cancelled run stops between tests rather than interrupting
             // one: cutting an RPC short would leave the interpreter unusable
             // and skip the `per="scope"` teardown below.
@@ -438,6 +455,7 @@ impl Worker {
                             result_tx,
                             cancel,
                             abort,
+                            turns,
                         }) => {
                             if cancel.is_cancelled() {
                                 continue;
@@ -448,7 +466,7 @@ impl Worker {
                             let _run_open = result_tx.clone();
 
                             let exit = {
-                                let unit_future = self.handle_unit(unit, result_tx, &cancel);
+                                let unit_future = self.handle_unit(unit, result_tx, &cancel, turns.as_deref());
 
                                 tokio::pin!(unit_future);
 

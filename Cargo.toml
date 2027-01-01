@@ -17,7 +17,7 @@ license = "MIT"
 
 [workspace.dependencies]
 async-channel = "2"
-salsa = "0.27"
+salsa = "0.29"
 ignore = "0.4"
 ruff_python_ast = { git = "https://github.com/astral-sh/ruff", tag = "0.17.8" }
 # Without `stacker`, a deeply nested test file overflows the stack and aborts.

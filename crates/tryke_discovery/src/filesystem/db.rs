@@ -98,7 +98,7 @@ pub(crate) fn parse_file(db: &dyn Db, file: SourceFile) -> ParsedAst {
     ParsedAst::parse(file.text(db))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(returns(clone))]
 pub fn discover_file(db: &dyn Db, file: SourceFile) -> DiscoveredFile {
     #[cfg(test)]
     count_discover_file_execution(file.path(db));

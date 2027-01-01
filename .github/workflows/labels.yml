@@ -11,17 +11,17 @@ on:
       - .github/workflows/labels.yml
   workflow_dispatch:
 permissions:
+  contents: read
   issues: write
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
       # Dry-run on pull_request so label changes can be reviewed in CI output
       # without mutating the repo. Real sync only happens on push to main or
       # manual workflow_dispatch.
-      - uses: crazy-max/ghaction-github-labeler@v6.0.0
+      - uses: crazy-max/ghaction-github-labeler@v7.0.0
         with:
-          yaml-file: .github/labels.yml
+          files: .github/labels.yml
           skip-delete: true
           dry-run: ${{ github.event_name == 'pull_request' }}

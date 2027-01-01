@@ -31,6 +31,7 @@ pub(crate) async fn run_server_command(
             python_path: None,
             log_level: logging.level(),
             warm: false,
+            pdb: false,
         },
     )
     .await;

@@ -48,6 +48,10 @@ impl WorkerProcess {
     /// resolved Tryke level. `LevelFilter::Off` explicitly disables worker
     /// logging.
     ///
+    /// With `pdb`, the worker takes over the user's terminal for its standard
+    /// streams, so that a debugger in a test can use it. The pipes still carry
+    /// the RPC messages.
+    ///
     /// # Errors
     /// Returns an error if the Python process cannot be spawned or if its
     /// stdio pipes cannot be captured.
@@ -56,6 +60,7 @@ impl WorkerProcess {
         python_path: &[&Path],
         root: &Path,
         log_level: log::LevelFilter,
+        pdb: bool,
     ) -> Result<Self> {
         debug!("Spawning worker: {python_bin} -m tryke.worker (log={log_level})");
 
@@ -64,6 +69,7 @@ impl WorkerProcess {
 
         command
             .args(["-m", "tryke.worker"])
+            .args(pdb.then_some("--pdb"))
             .env("PYTHONPATH", &pythonpath)
             .current_dir(root)
             .stdin(Stdio::piped())
@@ -868,6 +874,7 @@ mod tests {
             &[fixture.root(), &python_dir],
             fixture.root(),
             log::LevelFilter::Off,
+            false,
         )
         .await
         .expect("spawn worker");

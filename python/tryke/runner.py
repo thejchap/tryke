@@ -9,8 +9,8 @@ returns a typed result dict that the Rust reporter can deserialize.
 
 from __future__ import annotations
 
+import bdb
 import contextlib
-import doctest
 import io
 import sys
 import time
@@ -320,55 +320,6 @@ def build_executor_from_hooks(
     return executor
 
 
-def run_doctest(mod: object, object_path: str) -> TestResult:
-    """Execute the doctest(s) for *object_path* on *mod*.
-
-    Walks ``object_path`` off *mod* (e.g. ``"Foo.bar"``), finds all
-    contained DocTests, and runs them with stdout/stderr captured.
-    Returns a failed result if any examples failed, otherwise passed.
-    """
-    try:
-        obj = mod
-        if object_path:
-            for attr in object_path.split("."):
-                obj = getattr(obj, attr)
-    except Exception as exc:  # noqa: BLE001
-        return failed(
-            0,
-            f"{type(exc).__name__}: {exc}",
-            traceback.format_exc(),
-            [],
-            "",
-            "",
-        )
-
-    finder_name = object_path or getattr(mod, "__name__", "")
-    finder = doctest.DocTestFinder(verbose=False, recurse=False)
-    tests = finder.find(obj, name=finder_name)
-    output_buf = io.StringIO()
-    stdout_buf = io.StringIO()
-    stderr_buf = io.StringIO()
-    runner = doctest.DocTestRunner(verbose=False, optionflags=doctest.ELLIPSIS)
-
-    start = time.monotonic()
-    with (
-        contextlib.redirect_stdout(stdout_buf),
-        contextlib.redirect_stderr(stderr_buf),
-    ):
-        for dt in tests:
-            runner.run(dt, out=output_buf.write, clear_globs=False)
-
-    ms = int((time.monotonic() - start) * 1000)
-    with contextlib.redirect_stdout(io.StringIO()):
-        summary = runner.summarize(verbose=False)
-    out = stdout_buf.getvalue()
-    err = stderr_buf.getvalue()
-
-    if summary.failed > 0:
-        return failed(ms, output_buf.getvalue(), None, [], out, err)
-    return passed(ms, out, err)
-
-
 @contextlib.contextmanager
 def soft_assertion_context() -> Generator[SoftContext, None, None]:
     ctx = SoftContext()
@@ -379,13 +330,14 @@ def soft_assertion_context() -> Generator[SoftContext, None, None]:
         _set_soft_context(None)
 
 
-def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0915
+def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915
     fn: _FixtureFn,
     *,
     executor: HookExecutor,
     xfail: str | None = None,
     groups: list[str] | None = None,
     case_label: str | None = None,
+    capture: bool = True,
 ) -> TestResult:
     """Execute a single test function and return a typed result dict.
 
@@ -403,6 +355,9 @@ def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0915
         Scope chain for fixture scoping (e.g. ``["describe", "sub"]``).
     case_label:
         Label of the parametrized case to run (from ``@test.cases``).
+    capture:
+        Whether to collect stdout/stderr into the result. When false, output
+        goes straight to the current ``sys.stdout`` and ``sys.stderr``.
     """
     case_args: tuple[object, ...] = ()
     case_kwargs: CaseArgs | None = None
@@ -464,8 +419,8 @@ def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0915
     with soft_assertion_context() as ctx:
         try:
             with (
-                contextlib.redirect_stdout(stdout_buf),
-                contextlib.redirect_stderr(stderr_buf),
+                contextlib.redirect_stdout(stdout_buf if capture else sys.stdout),
+                contextlib.redirect_stderr(stderr_buf if capture else sys.stderr),
             ):
                 executor.run_test(
                     fn,
@@ -541,7 +496,8 @@ def run_test(  # noqa: C901, PLR0911, PLR0912, PLR0915
             ms = int((time.monotonic() - start) * 1000)
             out = stdout_buf.getvalue()
             err = stderr_buf.getvalue()
-            if is_xfail:
+            # Quitting the debugger is not the failure an xfail test expects.
+            if is_xfail and not isinstance(exc, bdb.BdbQuit):
                 return xfailed(ms, xfail_reason, out, err)
             return failed(
                 ms,

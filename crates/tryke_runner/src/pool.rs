@@ -1,13 +1,14 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use log::{LevelFilter, warn};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
@@ -81,6 +82,12 @@ pub struct WorkerRun {
     results: UnboundedReceiverStream<TestResult>,
     cancel: CancellationToken,
     abort: CancellationToken,
+    /// Set for `--pdb` runs, where each test waits until the caller asks for
+    /// its result. Otherwise a worker could reach the next breakpoint, and wait
+    /// there for the user, before the caller sees a failure and stops the run.
+    turns: Option<Arc<Semaphore>>,
+    /// Whether the caller has asked for a result that has not arrived yet.
+    awaiting_result: bool,
 }
 
 impl Stream for WorkerRun {
@@ -88,7 +95,17 @@ impl Stream for WorkerRun {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        Pin::new(&mut this.results).poll_next(cx)
+        if !this.awaiting_result {
+            this.awaiting_result = true;
+            if let Some(turns) = &this.turns {
+                turns.add_permits(1);
+            }
+        }
+        let result = Pin::new(&mut this.results).poll_next(cx);
+        if result.is_ready() {
+            this.awaiting_result = false;
+        }
+        result
     }
 }
 
@@ -128,19 +145,14 @@ pub struct WorkerPoolOptions<'a> {
     pub python_path: Option<&'a [PathBuf]>,
     pub log_level: LevelFilter,
     pub warm: bool,
+    /// Give the user's terminal to the worker, for debugging. There is only
+    /// one terminal, so this limits the pool to one worker.
+    pub pdb: bool,
 }
 
 impl WorkerPool {
     pub async fn spawn(project: &Project, options: WorkerPoolOptions<'_>) -> Self {
-        Self::spawn_from_parts(
-            options.size,
-            project.python(),
-            project.root(),
-            options.python_path,
-            options.log_level,
-            options.warm,
-        )
-        .await
+        Self::spawn_with_options(project.python(), project.root(), options).await
     }
 
     pub async fn spawn_from_parts(
@@ -151,7 +163,33 @@ impl WorkerPool {
         log_level: LevelFilter,
         warm: bool,
     ) -> Self {
-        let size = size.max(1);
+        Self::spawn_with_options(
+            python_bin,
+            root,
+            WorkerPoolOptions {
+                size,
+                python_path,
+                log_level,
+                warm,
+                pdb: false,
+            },
+        )
+        .await
+    }
+
+    async fn spawn_with_options(
+        python_bin: &str,
+        root: &Path,
+        options: WorkerPoolOptions<'_>,
+    ) -> Self {
+        let WorkerPoolOptions {
+            size,
+            python_path,
+            log_level,
+            warm,
+            pdb,
+        } = options;
+        let size = if pdb { 1 } else { size.max(1) };
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let python_path = python_path.map_or_else(
             || {
@@ -173,6 +211,7 @@ impl WorkerPool {
                 python_path,
                 root,
                 log_level,
+                pdb,
             },
         );
 
@@ -288,6 +327,7 @@ impl WorkerPool {
         let (stream_tx, stream_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let abort = CancellationToken::new();
+        let turns = self.config.pdb.then(|| Arc::new(Semaphore::new(0)));
 
         for unit in units {
             // `try_send`, not `send_blocking`: every caller is async, and
@@ -299,6 +339,7 @@ impl WorkerPool {
                 result_tx: stream_tx.clone(),
                 cancel: cancel.clone(),
                 abort: abort.clone(),
+                turns: turns.clone(),
             });
             if sent.is_err() {
                 cancel.cancel();
@@ -310,6 +351,8 @@ impl WorkerPool {
             results: UnboundedReceiverStream::new(stream_rx),
             cancel,
             abort,
+            turns,
+            awaiting_result: false,
         })
     }
 
@@ -520,6 +563,7 @@ mod tests {
                 python_path: Vec::new(),
                 root: PathBuf::new(),
                 log_level: LevelFilter::Off,
+                pdb: false,
             },
             work_tx,
             ctrl_txs: senders,

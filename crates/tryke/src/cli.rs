@@ -293,6 +293,18 @@ pub(crate) struct TestArgs {
     #[arg(long, default_value = "test")]
     pub(crate) dist: Dist,
 
+    /// Debug tests in the terminal with `breakpoint()`.
+    ///
+    /// Runs every test in one worker that owns the terminal, so
+    /// `breakpoint()` and `pdb.set_trace()` open a usable prompt. Test
+    /// output is shown as it is written instead of being captured, and
+    /// `--workers` is ignored. Requires a terminal.
+    ///
+    /// Unlike pytest's flag of the same name, this does not open the
+    /// debugger when a test fails.
+    #[arg(long, conflicts_with = "watch")]
+    pub(crate) pdb: bool,
+
     /// Watch the project and rerun affected tests on each change.
     ///
     /// Enters an interactive loop: tryke watches all `.py` files
@@ -359,6 +371,7 @@ impl TestArgs {
             maxfail: None,
             workers: default_worker_count(),
             dist: Dist::Test,
+            pdb: false,
             watch: true,
             all: false,
             now: false,

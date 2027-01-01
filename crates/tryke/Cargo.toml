@@ -31,6 +31,9 @@ tryke_snapshot = { workspace = true }
 tryke_types = { workspace = true }
 tryke_watcher = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["term"] }
+
 [dev-dependencies]
 insta = { version = "1", features = ["filters"] }
 proptest = { workspace = true }

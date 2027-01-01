@@ -21,6 +21,7 @@ use tryke_types::{
 use tryke_watcher::{FileChangeBatch, FileWatcher};
 
 use super::CommandOrigin;
+use super::debug_terminal::DebugTerminal;
 use crate::ExitStatus;
 use crate::cli::{GlobalArgs, TestArgs};
 use crate::logging::LogConfig;
@@ -89,7 +90,12 @@ pub(crate) async fn run_test_command(
         args.maxfail
     };
 
-    let mut reporter = build_reporter(args.reporter.kind(), verbosity, global.no_progress);
+    let mut reporter = build_reporter(
+        args.reporter.kind(),
+        verbosity,
+        global.no_progress,
+        !args.pdb,
+    );
     let cwd = env::current_dir()?;
     let project = Project::load(
         args.root.as_deref().unwrap_or(&cwd),
@@ -172,6 +178,9 @@ pub(crate) async fn run_test_command(
         return Ok(ExitStatus::Success);
     }
 
+    // Held until the workers are gone, then restores the terminal.
+    let _terminal = args.pdb.then(DebugTerminal::open).transpose()?;
+
     let history = discoverer.load_scheduling_history();
     // let mut _snapshots = SnapshotRun::begin(SnapshotRunOptions {
     //     root: project.root().into(),
@@ -187,6 +196,7 @@ pub(crate) async fn run_test_command(
         maxfail,
         args.workers,
         args.dist.into(),
+        args.pdb,
         Some(discovery_duration),
         changed_selection,
         &cancellation,
@@ -216,6 +226,7 @@ async fn run_tests(
     maxfail: Option<usize>,
     workers: usize,
     dist: DistMode,
+    pdb: bool,
     discovery_duration: Option<Duration>,
     changed_selection: Option<ChangedSelectionSummary>,
     cancellation: &CancellationToken,
@@ -229,6 +240,7 @@ async fn run_tests(
             python_path: None,
             log_level,
             warm: true,
+            pdb,
         },
     )
     .await;
@@ -249,7 +261,10 @@ async fn run_tests(
         cancellation,
     )
     .await;
-    save_scheduling_history(&mut history);
+    // Durations from a debug run include the time spent at the prompt.
+    if !pdb {
+        save_scheduling_history(&mut history);
+    }
     let shutdown_result = pool.shutdown().await;
 
     combine_shutdown(run_result, shutdown_result)
@@ -664,6 +679,7 @@ async fn run_watch(
             python_path: None,
             log_level,
             warm: false,
+            pdb: false,
         },
     )
     .await;
@@ -1245,6 +1261,7 @@ mod execution_tests {
             None,
             1,
             DistMode::Test,
+            false,
             None,
             None,
             &cancellation,
@@ -1371,6 +1388,7 @@ mod execution_tests {
                 None,
                 1,
                 DistMode::Test,
+                false,
                 None,
                 None,
                 &cancellation,
@@ -1425,6 +1443,7 @@ def test_slow(value: Annotated[str, Depends(resource)]):
             Some(1),
             1,
             DistMode::Test,
+            false,
             None,
             None,
             &CancellationToken::new(),
@@ -1819,6 +1838,7 @@ def test_failing():
             None,
             1,
             DistMode::Test,
+            false,
             None,
             None,
             &CancellationToken::new(),
@@ -1894,6 +1914,7 @@ def test_failing():
             None,
             1,
             DistMode::Test,
+            false,
             None,
             None,
             &CancellationToken::new(),
@@ -2008,6 +2029,7 @@ def test_failing():
                 None,
                 1,
                 DistMode::Test,
+                false,
                 None,
                 None,
                 &cancellation,

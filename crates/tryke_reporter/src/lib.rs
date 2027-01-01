@@ -40,10 +40,14 @@ pub enum ReporterKind {
 /// Build the selected reporter and apply terminal progress behavior.
 #[cfg(feature = "terminal")]
 #[must_use]
+///
+/// `live` allows a status bar that redraws itself. Turn it off when something
+/// else writes to the terminal during the run.
 pub fn build_reporter(
     kind: ReporterKind,
     verbosity: Verbosity,
     no_progress: bool,
+    live: bool,
 ) -> Box<dyn Reporter> {
     // Next and Sugar render their own progress UI, so native terminal
     // progress is only layered over the non-live text and dot reporters.
@@ -58,7 +62,9 @@ pub fn build_reporter(
         ReporterKind::Text => Box::new(TextReporter::with_verbosity(verbosity)),
         ReporterKind::Dot if use_progress => Box::new(ProgressReporter::new(DotReporter::new())),
         ReporterKind::Dot => Box::new(DotReporter::new()),
+        ReporterKind::Next if !live => Box::new(NextReporter::with_writer(std::io::stdout())),
         ReporterKind::Next => Box::new(NextReporter::new()),
+        ReporterKind::Sugar if !live => Box::new(SugarReporter::with_writer(std::io::stdout())),
         ReporterKind::Sugar => Box::new(SugarReporter::new()),
         ReporterKind::Json => Box::new(JSONReporter::new()),
         ReporterKind::Junit => Box::new(JUnitReporter::new()),
@@ -81,7 +87,8 @@ mod tests {
             ReporterKind::Next,
             ReporterKind::Sugar,
         ] {
-            drop(build_reporter(kind, Verbosity::Normal, true));
+            drop(build_reporter(kind, Verbosity::Normal, true, true));
+            drop(build_reporter(kind, Verbosity::Normal, true, false));
         }
     }
 }

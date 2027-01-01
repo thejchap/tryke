@@ -15,12 +15,12 @@ import shutil
 from pathlib import Path
 from typing import Any, TypedDict
 
+from tryke.doctest_runner import run_doctest
 from tryke.runner import (
     HookInfo,
     TestResult,
     build_executor_from_hooks,
     failed,
-    run_doctest,
     run_test,
 )
 

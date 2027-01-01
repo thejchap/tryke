@@ -3,6 +3,7 @@
 import initSource from "../../../python/tryke/__init__.py?raw";
 import expectSource from "../../../python/tryke/expect.py?raw";
 import hooksSource from "../../../python/tryke/hooks.py?raw";
+import doctestRunnerSource from "../../../python/tryke/doctest_runner.py?raw";
 import runnerSource from "../../../python/tryke/runner.py?raw";
 import playgroundSource from "../../../python/tryke/playground.py?raw";
 import guardSource from "../../../python/tryke_guard.py?raw";
@@ -33,6 +34,7 @@ async function init() {
   py.FS.writeFile("/home/pyodide/tryke/expect.py", expectSource);
   py.FS.writeFile("/home/pyodide/tryke/hooks.py", hooksSource);
   py.FS.writeFile("/home/pyodide/tryke/runner.py", runnerSource);
+  py.FS.writeFile("/home/pyodide/tryke/doctest_runner.py", doctestRunnerSource);
   py.FS.writeFile("/home/pyodide/tryke/playground.py", playgroundSource);
   py.FS.writeFile("/home/pyodide/tryke_guard.py", guardSource);
 

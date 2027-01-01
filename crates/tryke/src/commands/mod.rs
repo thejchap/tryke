@@ -1,4 +1,5 @@
 mod clean;
+mod debug_terminal;
 mod graph;
 mod server;
 mod test;

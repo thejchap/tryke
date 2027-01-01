@@ -151,6 +151,13 @@ async def async_operation():
 | `pytest test_file.py` | `tryke test test_file.py` |
 | `pytest test_file.py::test_func` | `tryke test test_file.py` + `-k func` |
 
+### Debugging
+
+| pytest | Tryke |
+|--------|-------|
+| `pytest` with `breakpoint()` in a test | `tryke test --pdb` |
+| `pytest --pdb` (debug on failure) | Not supported |
+
 ### Reporters
 
 | pytest | Tryke |

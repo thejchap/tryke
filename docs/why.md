@@ -19,9 +19,9 @@ Tryke's core — test discovery, scheduling, and reporting — is written in Rus
 
 Every `expect()` call produces its own expected/received diagnostic. In a test with 5 assertions, you see exactly which ones passed and which failed — in a single run, without re-running or adding print statements.
 
-### Zero dependencies
+### One dependency
 
-Tryke has no transitive Python dependencies. Your dependency tree stays clean.
+Tryke's only Python dependency is [debugpy](https://github.com/microsoft/debugpy), which editors use to debug tests. It has no dependencies of its own, and Tryke only loads it for debug runs.
 
 ### Modern API
 
@@ -80,7 +80,7 @@ Tryke also supports project-level discovery excludes through `[tool.tryke]` in `
 - **New projects** where you don't need existing pytest plugins
 - **Speed-sensitive CI** where test startup time matters
 - **Developer experience** — rich diagnostics, watch mode, and server mode out of the box
-- **Clean dependency trees** — Tryke adds zero transitive dependencies
+- **Clean dependency trees** — Tryke adds only debugpy, which has no dependencies of its own
 - **Async-heavy projects** — no extra plugins for async test support
 - **Fast incremental local runs** — `--changed` is useful when you want a lightweight affected-tests pass
 

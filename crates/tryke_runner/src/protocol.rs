@@ -40,6 +40,7 @@ pub enum RPCRequestMethod {
     RunTest,
     RunDoctest,
     Ping,
+    StartDebugger,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,6 +157,14 @@ pub struct FinalizeHooksParams {
 pub struct RunDoctestParams {
     pub module: String,
     pub object_path: String,
+}
+
+/// Where a debugger can attach to a worker.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DebuggerAddress {
+    pub host: String,
+    pub port: u16,
+    pub pid: u32,
 }
 
 pub use tryke_types::{AssertionWire, RunTestResultWire};

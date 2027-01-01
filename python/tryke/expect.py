@@ -139,6 +139,14 @@ class CaseEntry(NamedTuple):
     todo: str | None = None
 
 
+def _pop_case_flag(mutable: dict[str, object], name: str) -> str | None:
+    val = mutable.pop(name, None)
+    if val is not None and not isinstance(val, str):
+        msg = f"test.case() {name}= must be a string, got {type(val).__name__}"
+        raise TypeError(msg)
+    return val
+
+
 class _CaseSpec[**P]:
     """Type-carrying case descriptor produced by :meth:`_TestBuilder.case`.
 
@@ -171,20 +179,13 @@ class _CaseSpec[**P]:
         **kwargs: P.kwargs,
     ) -> None:
         mutable = dict(kwargs)
-        skip = mutable.pop("skip", None)
-        xfail = mutable.pop("xfail", None)
-        todo = mutable.pop("todo", None)
-        for name, val in [("skip", skip), ("xfail", xfail), ("todo", todo)]:
-            if val is not None and not isinstance(val, str):
-                msg = f"test.case() {name}= must be a string, got {type(val).__name__}"
-                raise TypeError(msg)
         self._entry = CaseEntry(
             label=label,
             args=tuple(args),
             kwargs=mutable,
-            skip=skip,  # type: ignore[arg-type]
-            xfail=xfail,  # type: ignore[arg-type]
-            todo=todo,  # type: ignore[arg-type]
+            skip=_pop_case_flag(mutable, "skip"),
+            xfail=_pop_case_flag(mutable, "xfail"),
+            todo=_pop_case_flag(mutable, "todo"),
         )
 
     @property

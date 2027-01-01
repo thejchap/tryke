@@ -48,6 +48,7 @@ Every message gets a reply, and none of these stop the server:
 | `-32600` | The message is JSON but not a request |
 | `-32601` | The method does not exist |
 | `-32602` | The parameters are invalid, such as a `run` with a `filter` that cannot be parsed. No tests run |
+| `-32000` | The debugger of a `debug` run could not start. No tests run |
 
 ### Capabilities
 
@@ -55,7 +56,7 @@ Every message gets a reply, and none of these stop the server:
 
 ```json
 {"jsonrpc": "2.0", "id": 1, "method": "initialize"}
-{"jsonrpc": "2.0", "id": 1, "result": {"version": "0.0.31", "capabilities": {"cancel": true}}}
+{"jsonrpc": "2.0", "id": 1, "result": {"version": "0.0.31", "capabilities": {"cancel": true, "debug": true}}}
 ```
 
 Servers up to 0.0.30 answer with error `-32601` (method not found). Treat that, or a missing capability, as unsupported.
@@ -70,6 +71,25 @@ Servers up to 0.0.30 answer with error `-32601` (method not found). Treat that, 
 `accepted` is `false` when no queued or running run has that ID. The `run` request still gets its response, and its result says how the run ended: `cancelled` is `true` if it was stopped, and `summary` counts only the tests that finished. `run_complete` carries the same `cancelled` field.
 
 Cancelling interrupts the running tests with `KeyboardInterrupt` and runs their fixture teardown, for both `per="test"` and `per="scope"` fixtures. A worker that has not finished after 2 seconds is killed, and any teardown left is skipped. On Windows, workers are killed at once and teardown does not run. The `run` response arrives once those workers are gone. Other runs and the server itself are not affected. A `run` whose `run_id` is still in use is rejected.
+
+### Debugging a run
+
+Add `"debug": true` to a `run` request to debug its tests with [debugpy](https://github.com/microsoft/debugpy). Check the `debug` capability first, because older servers ignore the field and run the tests normally.
+
+```json
+{"jsonrpc": "2.0", "id": 4, "method": "run", "params": {"run_id": "r2", "tests": ["test_math.py::adds"], "debug": true}}
+{"jsonrpc": "2.0", "method": "debug_ready", "params": {"run_id": "r2", "adapter": "debugpy", "host": "127.0.0.1", "port": 54321, "pid": 4242}}
+```
+
+When `debug_ready` arrives, connect a Debug Adapter Protocol client to `host` and `port` and send an `attach` request. No test module is imported until the client has sent `configurationDone`, so breakpoints in import-time code work too. `pid` is the process that runs the tests.
+
+- The selected tests run one at a time in a single new process, whatever `--workers` says.
+- There is no time limit on attaching or on a pause. Other runs wait in the queue until the debug run ends.
+- `cancel` works while the run waits for a debugger and while it is paused at a breakpoint.
+- If the debugger disconnects, the remaining tests finish without it. If the debugged process exits, they are reported as errors.
+- If no test matches, the run ends normally without `debug_ready`.
+- Closing the server's stdin cancels debug runs. Other accepted runs still finish.
+- Python processes that a test starts are not debugged.
 
 ### Streaming notifications
 

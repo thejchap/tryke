@@ -2,12 +2,16 @@
 //! 2.0 over the real binary's stdin/stdout, the way an editor plugin owns
 //! a spawned server child.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tryke_testing::TestProject;
 
 fn match_body() -> &'static str {
@@ -59,15 +63,28 @@ impl ServerSession {
     }
 
     fn spawn_for(command: &str, project: TestProject) -> io::Result<Self> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tryke"))
+        Self::spawn_with_log(command, project, None)
+    }
+
+    /// Like `spawn_for`, and writes debug logs to `log` if there is one.
+    fn spawn_with_log(command: &str, project: TestProject, log: Option<File>) -> io::Result<Self> {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_tryke"));
+        server
             .args([command, "--root"])
             .arg(project.root())
             .args(["--python", &tryke_testing::python_bin()])
             .args(["--workers", "1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        if let Some(log) = log {
+            // An inherited `RUST_LOG` would override `TRYKE_LOG`.
+            server
+                .env_remove("RUST_LOG")
+                .env("TRYKE_LOG", "debug")
+                .stderr(log);
+        }
+        let mut child = server.spawn()?;
 
         let stdin = child.stdin.take();
         let stdout = child
@@ -152,17 +169,22 @@ impl ServerSession {
         stdin.flush()
     }
 
+    /// Read the next frame. Every frame on stdout MUST parse as JSON: a
+    /// single stray print would corrupt the protocol for real clients.
+    fn read_message(&self) -> serde_json::Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(60))
+            .expect("server went quiet before sending a response");
+        serde_json::from_str(line.trim())
+            .unwrap_or_else(|e| panic!("non-JSON frame on stdout ({e}): {line:?}"))
+    }
+
     /// Read frames until one carries an `id` (the response — notifications
-    /// have none). Every frame on stdout MUST parse as JSON: a single
-    /// stray print would corrupt the protocol for real clients.
+    /// have none).
     fn read_response(&self) -> serde_json::Value {
         loop {
-            let line = self
-                .lines
-                .recv_timeout(Duration::from_secs(60))
-                .expect("server went quiet before sending a response");
-            let value: serde_json::Value = serde_json::from_str(line.trim())
-                .unwrap_or_else(|e| panic!("non-JSON frame on stdout ({e}): {line:?}"));
+            let value = self.read_message();
             if value.get("id").is_some() {
                 return value;
             }
@@ -546,10 +568,12 @@ fn server_speaks_json_rpc_over_stdio() -> io::Result<()> {
     // Clients gate optional requests on the advertised capabilities.
     session.send(r#"{"jsonrpc":"2.0","id":10,"method":"initialize"}"#)?;
     let initialized = session.read_response();
-    assert_eq!(
-        initialized["result"]["capabilities"]["cancel"], true,
-        "unexpected initialize response: {initialized}"
-    );
+    for capability in ["cancel", "debug"] {
+        assert_eq!(
+            initialized["result"]["capabilities"][capability], true,
+            "unexpected initialize response: {initialized}"
+        );
+    }
 
     // Run → summary with the one passing test, echoing our run_id.
     session.send(r#"{"jsonrpc":"2.0","id":2,"method":"run","params":{"run_id":"e2e"}}"#)?;
@@ -597,5 +621,414 @@ fn server_exits_on_sigint_with_stdin_open() -> io::Result<()> {
         thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(status.code(), Some(130), "interrupted server: {status}");
+    Ok(())
+}
+
+/// A minimal Debug Adapter Protocol client, standing in for an editor.
+struct DebugClient {
+    reader: BufReader<TcpStream>,
+    next_seq: u64,
+}
+
+impl DebugClient {
+    fn connect(ready: &serde_json::Value) -> io::Result<Self> {
+        let host = ready["params"]["host"].as_str().unwrap_or_default();
+        let port = ready["params"]["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .ok_or_else(|| io::Error::other(format!("no port in {ready}")))?;
+        let stream = TcpStream::connect((host, port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        Ok(Self {
+            reader: BufReader::new(stream),
+            next_seq: 1,
+        })
+    }
+
+    /// Attaches with breakpoints at `lines` of `file`, then lets the tests start.
+    fn attach(&mut self, file: &Path, lines: &[u32]) -> io::Result<()> {
+        let breakpoints: Vec<_> = lines.iter().map(|line| json!({"line": line})).collect();
+        // Editors send plain Windows paths, without the verbatim prefix that
+        // `canonicalize` adds.
+        let file = file.to_string_lossy();
+        let file = file.strip_prefix(r"\\?\").unwrap_or(&file);
+        self.request("initialize", &json!({"adapterID": "tryke-test"}))?;
+        self.wait_for("initialize")?;
+        // debugpy rejects an attach request whose arguments are empty.
+        self.request("attach", &json!({"justMyCode": true}))?;
+        self.wait_for("initialized")?;
+        self.request(
+            "setBreakpoints",
+            &json!({"source": {"path": file}, "breakpoints": breakpoints}),
+        )?;
+        self.wait_for("setBreakpoints")?;
+        self.request("configurationDone", &json!({}))
+    }
+
+    fn request(&mut self, command: &str, arguments: &serde_json::Value) -> io::Result<()> {
+        let body = json!({
+            "seq": self.next_seq,
+            "type": "request",
+            "command": command,
+            "arguments": arguments,
+        })
+        .to_string();
+        self.next_seq += 1;
+        write!(
+            self.reader.get_mut(),
+            "Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Reads until the event or response called `name` and returns its body.
+    fn wait_for(&mut self, name: &str) -> io::Result<serde_json::Value> {
+        loop {
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if self.reader.read_line(&mut header)? == 0 {
+                    return Err(io::Error::other(format!("debugger closed before {name}")));
+                }
+                match header.trim().split_once(": ") {
+                    Some(("Content-Length", value)) => {
+                        length = value.parse().map_err(io::Error::other)?;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            let mut body = vec![0; length];
+            self.reader.read_exact(&mut body)?;
+            let mut message: serde_json::Value = serde_json::from_slice(&body)?;
+            assert_ne!(message["success"], false, "{message}");
+            if message["event"] == name || message["command"] == name {
+                return Ok(message["body"].take());
+            }
+        }
+    }
+
+    /// Waits until the tests pause, and returns the thread and its line.
+    fn wait_for_pause(&mut self) -> io::Result<(u64, u64)> {
+        let stopped = self.wait_for("stopped")?;
+        let thread = stopped["threadId"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other(format!("no thread in {stopped}")))?;
+        self.request("stackTrace", &json!({"threadId": thread}))?;
+        let stack = self.wait_for("stackTrace")?;
+        // Shown only when the test fails, to explain an unexpected pause.
+        eprintln!("Paused at {}", stack["stackFrames"][0]);
+        let line = stack["stackFrames"][0]["line"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other(format!("no line in {stack}")))?;
+        Ok((thread, line))
+    }
+}
+
+/// Line 5 runs at import, 10 and 15 in fixture teardown, 19 in the first test,
+/// and 24 is a `breakpoint()`.
+const DEBUG_SOURCE: &str = r#"import pathlib
+
+from tryke import Depends, expect, fixture, test
+
+VALUE = 1
+
+@fixture
+def resource() -> None:
+    yield
+    pathlib.Path(__file__).with_name("teardown").touch()
+
+@fixture(per="scope")
+def scoped() -> None:
+    yield
+    pathlib.Path(__file__).with_name("scope-teardown").touch()
+
+@test
+def first(_: None = Depends(resource), __: None = Depends(scoped)):
+    expect(VALUE).to_equal(1)
+
+@test
+def second():
+    marker = 2
+    breakpoint()
+    expect(marker).to_equal(2)
+"#;
+
+/// Starts a debug run of the tests that match `filter`, and returns its session
+/// and `debug_ready` message.
+fn start_debug_run(filter: &str) -> io::Result<(ServerSession, serde_json::Value)> {
+    start_logged_debug_run(filter, None)
+}
+
+fn start_logged_debug_run(
+    filter: &str,
+    log: Option<File>,
+) -> io::Result<(ServerSession, serde_json::Value)> {
+    let project = TestProject::with_files([("test_debug.py", DEBUG_SOURCE)])?;
+    let mut session = ServerSession::spawn_with_log("server", project, log)?;
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "run",
+        "params": {"run_id": "dbg", "debug": true, "filter": filter},
+    });
+    session.send(request.to_string())?;
+    let mut started = session.read_message();
+    // The file watcher may still report the files created above.
+    while started["method"] == "discover_complete" {
+        started = session.read_message();
+    }
+    assert_eq!(started["method"], "run_start", "{started}");
+    let ready = session.read_message();
+    assert_eq!(ready["method"], "debug_ready", "{ready}");
+    assert_eq!(ready["params"]["run_id"], "dbg", "{ready}");
+    assert_eq!(ready["params"]["adapter"], "debugpy", "{ready}");
+    session.worker_pid = ready["params"]["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok());
+    assert!(session.worker_pid.is_some_and(process_alive), "{ready}");
+    Ok((session, ready))
+}
+
+#[test]
+fn debug_run_pauses_at_breakpoints() -> io::Result<()> {
+    let (mut session, ready) = start_debug_run("first or second")?;
+    let file = session._project.root().join("test_debug.py");
+    let mut debugger = DebugClient::connect(&ready)?;
+    debugger.attach(&file, &[5, 19])?;
+
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let (thread, line) = debugger.wait_for_pause()?;
+        lines.push(line);
+        debugger.request("continue", &json!({"threadId": thread}))?;
+    }
+    // debugpy stops on the line after a `breakpoint()` call.
+    assert_eq!(lines, [5, 19, 25]);
+
+    let run = session.read_response();
+    assert_eq!(run["result"]["summary"]["passed"], 2, "{run}");
+    debugger.wait_for("terminated")?;
+
+    // The next normal run neither waits for a debugger nor reuses the process.
+    session.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"run","params":{"run_id":"normal","filter":"first"}}"#,
+    )?;
+    let run = session.read_response();
+    assert_eq!(run["result"]["summary"]["passed"], 1, "{run}");
+    assert!(session.close_and_wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn debug_run_can_be_cancelled_before_and_after_attaching() -> io::Result<()> {
+    // The line to pause at, or `None` to cancel while nobody has attached.
+    for paused_at in [None, Some(19), Some(10), Some(15)] {
+        let (mut session, ready) = start_debug_run("first")?;
+        let root = session._project.root().to_path_buf();
+        let mut debugger = None;
+        if let Some(line) = paused_at {
+            let client = debugger.insert(DebugClient::connect(&ready)?);
+            client.attach(&root.join("test_debug.py"), &[line])?;
+            assert_eq!(client.wait_for_pause()?.1, u64::from(line));
+        }
+        session.send(r#"{"jsonrpc":"2.0","id":2,"method":"cancel","params":{"run_id":"dbg"}}"#)?;
+        let accepted = session.read_response();
+        assert_eq!(accepted["result"]["accepted"], true, "{accepted}");
+        let run = session.read_response();
+        assert_eq!(run["result"]["cancelled"], true, "{run}");
+        if cfg!(unix) {
+            for marker in ["teardown", "scope-teardown"] {
+                assert_eq!(
+                    root.join(marker).exists(),
+                    paused_at.is_some(),
+                    "{marker}, paused at {paused_at:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn debug_run_logs_each_step_of_attaching() -> io::Result<()> {
+    // Outside the tested project, whose files the server watches.
+    let logs = TestProject::with_files([("server.log", "")])?;
+    let path = logs.root().join("server.log");
+    let (mut session, ready) = start_logged_debug_run("first", Some(File::create(&path)?))?;
+    let mut debugger = DebugClient::connect(&ready)?;
+    debugger.attach(&session._project.root().join("test_debug.py"), &[19])?;
+    debugger.wait_for_pause()?;
+    session.send(r#"{"jsonrpc":"2.0","id":2,"method":"cancel","params":{"run_id":"dbg"}}"#)?;
+    session.read_response();
+    session.read_response();
+    assert!(session.close_and_wait()?.success());
+
+    let log = std::fs::read_to_string(path)?;
+    let mut steps = vec![
+        format!("listening on 127.0.0.1:{}", ready["params"]["port"]),
+        "waiting for a debugger to attach".to_owned(),
+        "debugger attached".to_owned(),
+    ];
+    // Windows kills the worker instead of interrupting it.
+    if cfg!(unix) {
+        steps.push("Debugger detached by an interrupt".to_owned());
+    }
+    let mut rest = log.as_str();
+    for step in steps {
+        let (_, after) = rest
+            .split_once(&step)
+            .ok_or_else(|| io::Error::other(format!("no {step:?} in order in {log}")))?;
+        rest = after;
+    }
+    Ok(())
+}
+
+#[test]
+fn debug_log_keeps_an_unfinished_last_line_of_worker_stderr() -> io::Result<()> {
+    let source = "import os\n\nfrom tryke import test\n\n\n\
+                  @test\ndef writes():\n    os.write(2, b'first\\nunfinished')\n";
+    let logs = TestProject::with_files([("server.log", "")])?;
+    let path = logs.root().join("server.log");
+    let project = TestProject::with_files([("test_stderr.py", source)])?;
+    let mut session = ServerSession::spawn_with_log("server", project, Some(File::create(&path)?))?;
+    session.send(r#"{"jsonrpc":"2.0","id":1,"method":"run","params":{"run_id":"r"}}"#)?;
+    let run = session.read_response();
+    assert_eq!(run["result"]["summary"]["passed"], 1, "{run}");
+    assert!(session.close_and_wait()?.success());
+
+    let log = std::fs::read_to_string(path)?;
+    for line in ["Worker stderr: first", "Worker stderr: unfinished"] {
+        assert!(log.contains(line), "no {line:?} in {log}");
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_input_ends_a_debug_run_nobody_attached_to() -> io::Result<()> {
+    let (mut session, _ready) = start_debug_run("first or second")?;
+    assert!(session.close_and_wait()?.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn debug_run_reports_tests_after_the_process_dies() -> io::Result<()> {
+    let (session, ready) = start_debug_run("first or second")?;
+    let file = session._project.root().join("test_debug.py");
+    let mut debugger = DebugClient::connect(&ready)?;
+    debugger.attach(&file, &[19])?;
+    debugger.wait_for_pause()?;
+    let pid = ready["params"]["pid"].to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pid])
+            .status()?
+            .success()
+    );
+
+    // Left to a new process, `breakpoint()` would block on the RPC pipe.
+    let run = session.read_response();
+    assert_eq!(run["result"]["summary"]["errors"], 2, "{run}");
+    Ok(())
+}
+
+#[test]
+fn debug_run_without_a_debugger_to_wait_for_still_answers() -> io::Result<()> {
+    let run = |project: TestProject| -> io::Result<serde_json::Value> {
+        let mut session = ServerSession::spawn_for("server", project)?;
+        session.send(
+            r#"{"jsonrpc":"2.0","id":1,"method":"run","params":{"run_id":"dbg","debug":true}}"#,
+        )?;
+        let answer = loop {
+            let message = session.read_message();
+            assert_ne!(message["method"], "debug_ready", "{message}");
+            if message.get("id").is_some() {
+                break message;
+            }
+        };
+        session.send(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)?;
+        assert_eq!(session.read_response()["result"], "pong");
+        Ok(answer)
+    };
+
+    // With nothing to debug, a broken debugpy does not matter.
+    let broken_debugpy = ("debugpy.py", "raise ImportError('debugpy is broken')\n");
+    let empty = run(TestProject::with_files([broken_debugpy])?)?;
+    assert_eq!(empty["result"]["summary"]["passed"], 0, "{empty}");
+
+    let broken = run(TestProject::with_files([
+        ("test_match.py", match_body()),
+        broken_debugpy,
+    ])?)?;
+    assert_eq!(broken["error"]["code"], -32000, "{broken}");
+    let message = broken["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("debugpy is broken"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn cancelling_during_debugger_startup_lets_listen_finish() -> io::Result<()> {
+    let fake_debugpy = r"from pathlib import Path
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def configure(**_kwargs):
+    pass
+
+
+def listen(address):
+    (ROOT / 'listen_started').write_text('1')
+    time.sleep(0.3)
+    (ROOT / 'listen_finished').write_text('1')
+    return address
+";
+    let project = TestProject::with_files([
+        ("test_match.py", match_body()),
+        ("debugpy/__init__.py", fake_debugpy),
+        ("debugpy/server/__init__.py", ""),
+        ("debugpy/server/api.py", ""),
+    ])?;
+    let started = project.root().join("listen_started");
+    let finished = project.root().join("listen_finished");
+
+    let mut session = ServerSession::spawn_for("server", project)?;
+    session.send(
+        r#"{"jsonrpc":"2.0","id":1,"method":"run","params":{"run_id":"dbg","debug":true}}"#,
+    )?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "debugpy.listen() never started"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    session.send(r#"{"jsonrpc":"2.0","id":2,"method":"cancel","params":{"run_id":"dbg"}}"#)?;
+
+    let mut run = None;
+    let mut cancel = None;
+    while run.is_none() || cancel.is_none() {
+        let message = session.read_message();
+        assert_ne!(message["method"], "debug_ready", "{message}");
+        match message.get("id").and_then(serde_json::Value::as_u64) {
+            Some(1) => run = Some(message),
+            Some(2) => cancel = Some(message),
+            _ => {}
+        }
+    }
+
+    let run = run.ok_or_else(|| io::Error::other("missing run response"))?;
+    assert_eq!(run["result"]["cancelled"], true, "{run}");
+    assert_eq!(run["result"]["summary"]["passed"], 0, "{run}");
+    assert!(
+        finished.exists(),
+        "worker was killed mid-listen instead of letting debugpy.listen() finish"
+    );
+    assert!(session.close_and_wait()?.success());
     Ok(())
 }

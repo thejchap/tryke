@@ -15,10 +15,16 @@ use tokio_util::sync::CancellationToken;
 use tryke_config::Project;
 use tryke_types::TestResult;
 
+use crate::protocol::DebuggerAddress;
 use crate::schedule::WorkUnit;
-use crate::worker::{Worker, WorkerCtrl, WorkerMsg};
+use crate::worker::{Worker, WorkerConfig, WorkerCtrl, WorkerMsg};
 
 const WORKER_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Covers interpreter startup plus debugpy, which starts a process of its own.
+const DEBUGGER_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time to let an in-flight `debugpy.listen()` finish connecting to its
+/// daemonized adapter after cancellation, so killing the worker disconnects it.
+const DEBUGGER_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
@@ -44,6 +50,9 @@ impl WorkerControlOperation {
 }
 
 pub struct WorkerPool {
+    /// How every worker in this pool starts its interpreter.
+    config: WorkerConfig,
+
     /// Sender channel for work units
     ///
     /// Workers claim individual units off of this
@@ -144,7 +153,6 @@ impl WorkerPool {
     ) -> Self {
         let size = size.max(1);
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let python_bin = python_bin.to_owned();
         let python_path = python_path.map_or_else(
             || {
                 let mut paths = vec![root.clone()];
@@ -158,6 +166,94 @@ impl WorkerPool {
             },
             <[PathBuf]>::to_vec,
         );
+        let pool = Self::start(
+            size,
+            WorkerConfig {
+                python_bin: python_bin.to_owned(),
+                python_path,
+                root,
+                log_level,
+            },
+        );
+
+        // Pre-warming is best-effort: a worker that misses the deadline just
+        // pays interpreter startup on its first unit. Unlike a missed restart
+        // it cannot leave stale code behind, so it must not fail construction.
+        if warm && let Err(error) = pool.warm().await {
+            warn!("{error:#}");
+        }
+
+        pool
+    }
+
+    /// Start a separate one-worker pool that a debugger can attach to.
+    ///
+    /// The pool runs its units one at a time in the debugged process. The first
+    /// one waits, without a time limit, until a debugger attaches. Returns
+    /// `Ok(None)` if `cancel` fires before the debugger is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worker or debugpy cannot start.
+    pub async fn spawn_debug(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(Self, DebuggerAddress)>> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let pool = Self::start(1, self.config.clone());
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if let Some(ctrl_tx) = pool.ctrl_txs.first() {
+            // A departed worker drops `ack_tx`, which `ack_rx` reports below.
+            let _ = ctrl_tx.send(WorkerCtrl::StartDebugger {
+                cancel: cancel.clone(),
+                ack: ack_tx,
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + DEBUGGER_START_TIMEOUT;
+        tokio::pin!(ack_rx);
+
+        let outcome = tokio::select! {
+            biased;
+            result = tokio::time::timeout_at(deadline, &mut ack_rx) => Some(result),
+            () = cancel.cancelled() => None,
+        };
+
+        let Some(result) = outcome else {
+            // If `debugpy.listen()` already spawned its daemonized adapter,
+            // killing the worker before pydevd connects leaves the adapter
+            // waiting indefinitely on its listening sockets. Let startup finish
+            // briefly so shutting down the worker disconnects it cleanly.
+            let _ = tokio::time::timeout(DEBUGGER_CANCEL_GRACE, ack_rx).await;
+            let _ = pool.shutdown().await;
+            return Ok(None);
+        };
+
+        let address = match result {
+            Ok(Ok(Ok(Some(address)))) => address,
+            Ok(Ok(Ok(None))) => {
+                let _ = pool.shutdown().await;
+                return Ok(None);
+            }
+            Ok(Ok(Err(error))) => {
+                let _ = pool.shutdown().await;
+                return Err(error);
+            }
+            Ok(Err(_)) => {
+                let _ = pool.shutdown().await;
+                return Err(anyhow!("worker task exited"));
+            }
+            Err(_) => {
+                let _ = pool.shutdown().await;
+                return Err(anyhow!("no answer within {DEBUGGER_START_TIMEOUT:?}"));
+            }
+        };
+        Ok(Some((pool, address)))
+    }
+
+    fn start(size: usize, config: WorkerConfig) -> Self {
         let (work_tx, work_rx) = async_channel::unbounded();
         let mut ctrl_txs = Vec::with_capacity(size);
         let shutdown = CancellationToken::new();
@@ -168,31 +264,18 @@ impl WorkerPool {
             let shutdown = shutdown.clone();
             let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
             ctrl_txs.push(ctrl_tx);
-            let worker = Worker::new(
-                python_bin.clone(),
-                python_path.clone(),
-                root.clone(),
-                log_level,
-            );
+            let worker = Worker::new(config.clone());
 
             workers.spawn(worker.run(work_rx, ctrl_rx, shutdown));
         }
 
-        let pool = Self {
+        Self {
+            config,
             work_tx,
             ctrl_txs,
             shutdown,
             workers,
-        };
-
-        // Pre-warming is best-effort: a worker that misses the deadline just
-        // pays interpreter startup on its first unit. Unlike a missed restart
-        // it cannot leave stale code behind, so it must not fail construction.
-        if warm && let Err(error) = pool.warm().await {
-            warn!("{error:#}");
         }
-
-        pool
     }
 
     /// Queues `units` for the workers and streams their results.
@@ -432,6 +515,12 @@ mod tests {
         }
 
         let pool = WorkerPool {
+            config: WorkerConfig {
+                python_bin: test_python_bin(),
+                python_path: Vec::new(),
+                root: PathBuf::new(),
+                log_level: LevelFilter::Off,
+            },
             work_tx,
             ctrl_txs: senders,
             shutdown: CancellationToken::new(),
